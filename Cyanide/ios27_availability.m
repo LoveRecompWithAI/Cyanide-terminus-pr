@@ -45,7 +45,6 @@ NSString *ios27_unavailable_key(NSString *enabledKey)
             kSettingsQuickLoaderEnabled:     kLive,
             kSettingsRepoTweaksEnabled:      kLive,
             kSettingsPowercuffEnabled:          kProcess,   // thermalmonitord
-            kSettingsCarPlayWithoutSiriEnabled: kProcess,   // CarPlay
             kSettingsFloatingDockEnabled:    kAdapt,
             kSettingsSBToolsWithTweaks:      kAdapt,
         };

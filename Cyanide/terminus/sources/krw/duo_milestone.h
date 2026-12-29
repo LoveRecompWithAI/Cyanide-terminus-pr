@@ -192,6 +192,9 @@ FOUNDATION_EXPORT BOOL krw_duo_memory_probe(
 /// VM-map/page-mapping path is used.
 FOUNDATION_EXPORT BOOL krw_duo_general_session_start(
     krw_log_block_t _Nullable logger, NSError **error);
+FOUNDATION_EXPORT BOOL krw_duo_general_session_start_for_process(
+    const char * _Nullable processName,
+    krw_log_block_t _Nullable logger, NSError **error);
 /// YES after a Duo session retained SpringBoard's target exception handler
 /// (threads_ro rotated). A SpringBoard/device reboot is required before the
 /// next session; the target thread cannot be safely re-armed in this boot.

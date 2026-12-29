@@ -38,6 +38,7 @@
 #import "../kexploit/krw.h"
 #import "../kexploit/offsets.h"
 #import "../terminus/sources/krw/duo_milestone.h"
+#import "../terminus/sources/krw/rc_layout.h"
 #import "../kexploit/kutils.h"
 #import "../kexploit/terminus_backend.h"
 #import "../kexploit/terminus_a13_legacy.h"
@@ -5249,6 +5250,30 @@ int init_remote_call(const char* process, bool useMigFilterBypass) {
         printf("[A13 LEGACY] Session start failed: %s\n",
                legacyError.UTF8String ?: "unknown error");
         log_user("[RC] A13 Legacy session failed: %s\n",
+                 legacyError.UTF8String ?: "unknown error");
+        remote_call_note_init_failure(RemoteCallInitFailureOther, 0);
+        return -1;
+    }
+    if (process && strcmp(process, "CarPlay") == 0 &&
+        TerminusA13LegacyDevice()) {
+        if (!TerminusA13LegacySessionSupported()) {
+            NSString *reason = TerminusA13LegacyNeedsRestart()
+                ? @"A13 Legacy RemoteCall needs a device restart"
+                : @"A13 Legacy RemoteCall is not available";
+            printf("[A13 LEGACY] %s\n", reason.UTF8String);
+            log_user("[RC] %s\n", reason.UTF8String);
+            remote_call_note_init_failure(RemoteCallInitFailureOther, 0);
+            return -1;
+        }
+        if (RCDemoPIDForName(process) <= 1) {
+            remote_call_note_init_failure(RemoteCallInitFailureProcessMissing, 0);
+            return -1;
+        }
+        NSString *legacyError = nil;
+        if (TerminusA13LegacySessionStartForProcess(@(process), &legacyError)) return 0;
+        printf("[A13 LEGACY] CarPlay session start failed: %s\n",
+               legacyError.UTF8String ?: "unknown error");
+        log_user("[RC] A13 Legacy CarPlay session failed: %s\n",
                  legacyError.UTF8String ?: "unknown error");
         remote_call_note_init_failure(RemoteCallInitFailureOther, 0);
         return -1;

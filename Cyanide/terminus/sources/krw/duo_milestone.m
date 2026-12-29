@@ -1643,18 +1643,27 @@ static NSString *RCProcessIdentityName(const RCDuoProcBSDInfo *identity) {
     return [NSString stringWithUTF8String:name] ?: @"";
 }
 
-static BOOL RCProcessIdentityIsLiveSpringBoard(
+static BOOL RCProcessIdentityIsLiveNamed(
     const RCDuoProcBSDInfo *identity,
-    const RCDuoProcBSDInfo *expected) {
+    const RCDuoProcBSDInfo *expected,
+    const char *expectedName) {
+    NSString *wanted = (expectedName && expectedName[0])
+        ? [NSString stringWithUTF8String:expectedName] : @"SpringBoard";
     if (!identity || identity->status == SZOMB ||
         (identity->flags & RCProcFlagInExit) != 0 ||
-        ![RCProcessIdentityName(identity) isEqualToString:@"SpringBoard"]) {
+        ![RCProcessIdentityName(identity) isEqualToString:wanted]) {
         return NO;
     }
     return !expected ||
         (identity->pid == expected->pid &&
          identity->startSeconds == expected->startSeconds &&
          identity->startMicroseconds == expected->startMicroseconds);
+}
+
+static BOOL RCProcessIdentityIsLiveSpringBoard(
+    const RCDuoProcBSDInfo *identity,
+    const RCDuoProcBSDInfo *expected) {
+    return RCProcessIdentityIsLiveNamed(identity, expected, "SpringBoard");
 }
 
 static BOOL RCVerifyLiveSpringBoardIdentity(
@@ -1706,6 +1715,7 @@ enum {
     RCDuoReturnWaitSliceMs = 250,
 };
 static pid_t gRCDuoHeldPID;
+static char gRCDuoHeldProcessName[32] = "SpringBoard";
 static RCDuoProcBSDInfo gRCDuoHeldIdentity;
 static BOOL gRCDuoHeldIdentityKnown;
 static int gRCDuoHeldKillBaseline;
@@ -1724,23 +1734,22 @@ static int RCDuoProbePID(pid_t pid) {
     return kill(pid, 0) == 0 ? 0 : errno;
 }
 
-static void RCDuoTargetTrackBegin(pid_t pid) {
+static void RCDuoTargetTrackBegin(pid_t pid, const char *processName) {
     int queryError = 0;
     atomic_store(&gRCDuoTargetLoss, KRWDuoSessionLossNone);
     gRCDuoHeldSinceNs = 0;
     gRCDuoHoldLimitActive = NO;
     gRCDuoHeldPID = pid;
+    strlcpy(gRCDuoHeldProcessName,
+            (processName && processName[0]) ? processName : "SpringBoard",
+            sizeof(gRCDuoHeldProcessName));
     gRCDuoHeldIdentityKnown =
         RCReadProcessIdentity(pid, &gRCDuoHeldIdentity, &queryError) &&
-        RCProcessIdentityIsLiveSpringBoard(&gRCDuoHeldIdentity, NULL);
+        RCProcessIdentityIsLiveNamed(&gRCDuoHeldIdentity, NULL,
+                                     gRCDuoHeldProcessName);
     gRCDuoHeldKillBaseline = RCDuoProbePID(pid);
 }
 
-/*
- * YES once the SpringBoard that owns the held thread has exited. Its thread
- * and task are freed then, so nothing may be written to them any more. The
- * answer is latched: a later process can reuse the PID.
- */
 static BOOL RCDuoTargetGone(void) {
     if (atomic_load(&gRCDuoTargetLoss) == KRWDuoSessionLossRestarted)
         return YES;
@@ -1749,11 +1758,10 @@ static BOOL RCDuoTargetGone(void) {
     RCDuoProcBSDInfo current = {0};
     if (gRCDuoHeldIdentityKnown &&
         RCReadProcessIdentity(gRCDuoHeldPID, &current, NULL)) {
-        gone = !RCProcessIdentityIsLiveSpringBoard(&current,
-                                                   &gRCDuoHeldIdentity);
+        gone = !RCProcessIdentityIsLiveNamed(&current,
+                                             &gRCDuoHeldIdentity,
+                                             gRCDuoHeldProcessName);
     } else {
-        /* kill() reports success for any zombie, even one this process may
-         * not signal, so a live EPERM turning into 0 is an exit as well. */
         int probe = RCDuoProbePID(gRCDuoHeldPID);
         gone = probe == ESRCH ||
             (probe == 0 && gRCDuoHeldKillBaseline == EPERM);
@@ -1765,11 +1773,11 @@ static BOOL RCDuoTargetGone(void) {
 static BOOL RCDuoTargetCheck(krw_log_block_t logger, NSError **error,
                              NSString *label) {
     if (!RCDuoTargetGone()) return YES;
-    RCLog(logger, @"RC DUO TARGET_GONE phase=%@ pid=%d held_s=%.1f",
-          label, (int)gRCDuoHeldPID, RCDuoHeldSeconds());
+    RCLog(logger, @"RC DUO TARGET_GONE phase=%@ target=%s pid=%d held_s=%.1f",
+          label, gRCDuoHeldProcessName, (int)gRCDuoHeldPID, RCDuoHeldSeconds());
     if (error) *error = RCError(230, [NSString stringWithFormat:
-        @"%@: SpringBoard (pid %d) is no longer running", label,
-        (int)gRCDuoHeldPID]);
+        @"%@: %s (pid %d) is no longer running", label,
+        gRCDuoHeldProcessName, (int)gRCDuoHeldPID]);
     return NO;
 }
 
@@ -11116,6 +11124,7 @@ typedef struct {
     int errorCode;
     char errorMessage[512];
     pid_t targetPID;
+    char targetProcessName[32];
     uint64_t generation;
     pthread_t thread;
 } RCDuoGeneralSessionState;
@@ -11607,6 +11616,7 @@ static BOOL RCDuoGeneralSessionLoop(
 static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
                                BOOL runMemoryProbe, BOOL runGeneralSession,
                                BOOL targetNonMain,
+                               const char *targetProcessName,
                                void (^progress)(NSInteger),
                                pid_t *remotePID, krw_log_block_t logger,
                                NSError **error) {
@@ -11707,25 +11717,25 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
     RCDuoExceptionMessage returnException = {0};
     BOOL success = NO;
 
+    const char *wantedName =
+        (targetProcessName && targetProcessName[0]) ? targetProcessName : "SpringBoard";
+    const BOOL targetingSpringBoard = strcmp(wantedName, "SpringBoard") == 0;
     gRCProcFindLogger = logger;
-    RCLog(logger, @"RC DUO BEGIN slide=0x%016llx", info.kernelSlide);
+    RCLog(logger, @"RC DUO BEGIN target=%s slide=0x%016llx", wantedName, info.kernelSlide);
     if (runOverlay && progress) progress(0);
-    pid_t springBoardPID = RCTargetPIDFromArguments();
-    const BOOL springBoardPIDHinted = RCTargetPIDWasHinted();
+    pid_t springBoardPID = targetingSpringBoard ? RCTargetPIDFromArguments() : RCDemoPIDForName(wantedName);
+    const BOOL springBoardPIDHinted = targetingSpringBoard ? RCTargetPIDWasHinted() : (springBoardPID > 1);
     if (!RCReadSessionBegin(&operationError,
                             @"remote-call discovery")) goto cleanup;
     readSessionOpen = YES;
     const pid_t selfPID = getpid();
     BOOL pairResolved = NO;
     if (springBoardPID > 1 && o->pid_hash_descriptor == 0) {
-        // A13 has no PID hash descriptor. Resolve self+target in one allproc
-        // walk instead of two (22s + 59s in the measured run).
         if (RCResolveProcPairByPID(selfPID, springBoardPID, info.kernelSlide,
                                    &selfProc, &targetProc,
                                    &operationError)) {
             pairResolved = YES;
         } else if (springBoardPIDHinted) {
-            // The cached/default hint is stale; fall back to the name walk.
             operationError = nil;
             springBoardPID = -1;
         } else {
@@ -11749,12 +11759,12 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
             BOOL hintNameOK =
                 RCRead(targetProc + o->proc_name, hintName,
                        sizeof(hintName) - 1, &hintNameError,
-                       @"SpringBoard PID hint proc name") &&
-                strcmp(hintName, "SpringBoard") == 0;
+                       @"target PID hint proc name") &&
+                strcmp(hintName, wantedName) == 0;
             if (!hintNameOK) {
                 RCLog(gRCProcFindLogger,
-                      @"RC DUO PROC-FIND hint pid=%d was not SpringBoard — falling back to name walk",
-                      (int)springBoardPID);
+                      @"RC DUO PROC-FIND hint pid=%d was not %s — falling back to name walk",
+                      (int)springBoardPID, wantedName);
                 springBoardPID = -1;
                 operationError = nil;
                 if (!selfProc &&
@@ -11762,7 +11772,7 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
                                         &selfProc, &operationError)) {
                     goto cleanup;
                 }
-                if (!RCResolveProcByName("SpringBoard", info.kernelSlide,
+                if (!RCResolveProcByName(wantedName, info.kernelSlide,
                                          selfProc, &targetProc,
                                          &springBoardPID, &operationError)) {
                     goto cleanup;
@@ -11771,21 +11781,19 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
         }
     }
     if (springBoardPID <= 1) {
-        // A stale PID hint can fail the pair/target lookup and clear
-        // springBoardPID; make sure selfProc is resolved before the name walk.
         if (!selfProc &&
             !RCResolveProcByPID(selfPID, info.kernelSlide,
                                 &selfProc, &operationError)) {
             goto cleanup;
         }
-        if (!RCResolveProcByName("SpringBoard", info.kernelSlide,
+        if (!RCResolveProcByName(wantedName, info.kernelSlide,
                                  selfProc,
                                  &targetProc, &springBoardPID,
                                  &operationError)) {
             goto cleanup;
         }
     }
-    RCDuoTargetTrackBegin(springBoardPID);
+    RCDuoTargetTrackBegin(springBoardPID, wantedName);
     RCDeriveProcTaskOffset(selfProc);
     RCDeriveProcTaskOffset(targetProc);
     selfTask = selfProc + o->proc_task;
@@ -11806,10 +11814,10 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
 
     char targetName[17] = {0};
     if (!RCRead(targetProc + o->proc_name, targetName, sizeof(targetName) - 1,
-                &operationError, @"SpringBoard proc name") ||
-        strcmp(targetName, "SpringBoard") != 0) {
+                &operationError, @"target proc name") ||
+        strcmp(targetName, wantedName) != 0) {
         if (!operationError) operationError = RCError(40,
-            @"kernel PID hash did not resolve SpringBoard");
+            [NSString stringWithFormat:@"kernel PID hash did not resolve %s", wantedName]);
         goto cleanup;
     }
     targetListHead = targetTask + o->task_threads;
@@ -12629,10 +12637,8 @@ cleanup:
 static void *RCDuoGeneralThreadMain(void *argument) {
     (void)argument;
     NSError *error = nil;
-    /* Match the proven one-shot path and target SpringBoard's first/main
-     * thread. The non-main second-thread target is the path that failed at
-     * the post-wake trigger. */
-    BOOL ok = RCRunDuoRemoteCall(NO, NO, NO, YES, NO, nil, NULL,
+    BOOL ok = RCRunDuoRemoteCall(NO, NO, NO, YES, NO,
+                                 gRCDuoGeneral.targetProcessName, nil, NULL,
                                  gRCDuoGeneralLogger, &error);
 
     pthread_mutex_lock(&gRCDuoGeneral.mutex);
@@ -12651,6 +12657,12 @@ static void *RCDuoGeneralThreadMain(void *argument) {
 
 BOOL krw_duo_general_session_start(krw_log_block_t logger,
                                    NSError **error) {
+    return krw_duo_general_session_start_for_process("SpringBoard", logger, error);
+}
+
+BOOL krw_duo_general_session_start_for_process(const char *processName,
+                                               krw_log_block_t logger,
+                                               NSError **error) {
     pthread_once(&gRCDuoGeneralInitOnce, RCDuoGeneralInitOnce);
     pthread_mutex_lock(&gRCDuoGeneral.apiMutex);
     pthread_mutex_lock(&gRCDuoGeneral.mutex);
@@ -12673,6 +12685,9 @@ BOOL krw_duo_general_session_start(krw_log_block_t logger,
     gRCDuoGeneral.errorCode = 0;
     gRCDuoGeneral.errorMessage[0] = '\0';
     gRCDuoGeneral.targetPID = 0;
+    strlcpy(gRCDuoGeneral.targetProcessName,
+            (processName && processName[0]) ? processName : "SpringBoard",
+            sizeof(gRCDuoGeneral.targetProcessName));
     gRCDuoGeneral.generation = 0;
     gRCDuoGeneralLogger = logger;
     int createResult = pthread_create(&gRCDuoGeneral.thread, NULL,
@@ -12929,20 +12944,22 @@ BOOL krw_duo_general_write(uint64_t address, const void *buffer, size_t size,
 
 BOOL krw_duo_remotecall_getpid(pid_t *remotePID, krw_log_block_t logger,
                                NSError **error) {
-    return RCRunDuoRemoteCall(NO, NO, NO, NO, NO, nil, remotePID, logger,
-                              error);
+    return RCRunDuoRemoteCall(NO, NO, NO, NO, NO, "SpringBoard", nil, remotePID,
+                              logger, error);
 }
 
 BOOL krw_duo_remote_call(void (^progress)(NSInteger),
                          krw_log_block_t logger, NSError **error) {
-    return RCRunDuoRemoteCall(YES, NO, NO, NO, NO, progress, NULL, logger,
-                              error);
+    return RCRunDuoRemoteCall(YES, NO, NO, NO, NO, "SpringBoard", progress, NULL,
+                              logger, error);
 }
 
 BOOL krw_duo_five_icon_demo(krw_log_block_t logger, NSError **error) {
-    return RCRunDuoRemoteCall(NO, YES, NO, NO, NO, nil, NULL, logger, error);
+    return RCRunDuoRemoteCall(NO, YES, NO, NO, NO, "SpringBoard", nil, NULL,
+                              logger, error);
 }
 
 BOOL krw_duo_memory_probe(krw_log_block_t logger, NSError **error) {
-    return RCRunDuoRemoteCall(NO, NO, YES, NO, YES, nil, NULL, logger, error);
+    return RCRunDuoRemoteCall(NO, NO, YES, NO, YES, "SpringBoard", nil, NULL,
+                              logger, error);
 }

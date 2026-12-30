@@ -2262,7 +2262,7 @@ static void settings_sync_fastlockx_lite_for_screen_state_async(const char *reas
             (void)settings_refresh_screen_lock_state(why);
             BOOL awake = settings_screen_awake_cached();
             BOOL locked = settings_screen_locked_cached();
-            BOOL active = !awake && locked;
+            BOOL active = awake && locked;
             int desiredState = active ? 1 : 0;
             if (!g_springboard_rc_ready || g_settings_actions_running) {
                 printf("[SETTINGS] FastLockX screen sync skipped: ready=%d actions=%d reason=%s active=%d awake=%d locked=%d\n",
@@ -11943,7 +11943,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                         if (ok) {
                             (void)settings_refresh_screen_awake_state("fastlockx install");
                             (void)settings_refresh_screen_lock_state("fastlockx install");
-                            BOOL active = !settings_screen_awake_cached() && settings_screen_locked_cached();
+                            BOOL active = settings_screen_awake_cached() && settings_screen_locked_cached();
                             bool syncOK = fastlockx_lite_set_always_on_active_in_session(active);
                             __sync_lock_test_and_set(&g_fastlockx_lite_remote_active_state,
                                                      syncOK ? (active ? 1 : 0) : -1);
@@ -23499,7 +23499,7 @@ void cyanide_present_contact(UIViewController *host)
                         if (ok) {
                             (void)settings_refresh_screen_awake_state("fastlockx direct enable");
                             (void)settings_refresh_screen_lock_state("fastlockx direct enable");
-                            BOOL active = !settings_screen_awake_cached() && settings_screen_locked_cached();
+                            BOOL active = settings_screen_awake_cached() && settings_screen_locked_cached();
                             bool syncOK = fastlockx_lite_set_always_on_active_in_session(active);
                             __sync_lock_test_and_set(&g_fastlockx_lite_remote_active_state,
                                                      syncOK ? (active ? 1 : 0) : -1);

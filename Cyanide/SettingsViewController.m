@@ -3431,6 +3431,16 @@ static BOOL settings_ensure_kexploit(void)
 
     if (g_kexploit_done) {
         if (kernel_session_ready()) {
+            if (terminus_backend_launchd_remote_call_supported() &&
+                !terminus_backend_is_helper_process() &&
+                !terminus_backend_is_helper_client() &&
+                !g_app_in_background &&
+                !excport_gate_blocked()) {
+                if (terminus_backend_transition_to_helper()) {
+                    log_user("[TERMINUS] Persistent launchd helper active — all plugins routed through helper.\n");
+                    settings_notify_remote_call_state_changed();
+                }
+            }
             log_user("[KRW] Reusing the live app KRW session; no exploit rerun needed.\n");
             return YES;
         }
@@ -3452,6 +3462,21 @@ static BOOL settings_ensure_kexploit(void)
     settings_notify_remote_call_state_changed();
     // Restore a launchd plist folder left widened by an interrupted OTA write.
     darksword_ota_retry_pending_dir_restore();
+
+    // Default to the launchd-spawned TerminusHelper across plugins/tools
+    // on supported targets while Cyanide is still in the foreground.
+    if (terminus_backend_launchd_remote_call_supported() &&
+        !terminus_backend_is_helper_process() &&
+        !terminus_backend_is_helper_client() &&
+        !g_app_in_background &&
+        !excport_gate_blocked()) {
+        if (terminus_backend_transition_to_helper()) {
+            log_user("[TERMINUS] Persistent launchd helper active — all plugins routed through helper.\n");
+            settings_notify_remote_call_state_changed();
+        } else {
+            log_user("[TERMINUS] Persistent launchd helper handoff skipped; continuing on direct KRW session.\n");
+        }
+    }
     return YES;
 }
 
@@ -4237,6 +4262,7 @@ static void settings_install_terminus_helper_for_background(void)
     if (terminus_backend_is_helper_process() ||
         terminus_backend_is_helper_client()) return;
     if (terminus_backend_helper_waiting_for_self()) return;
+    if (g_app_in_background || excport_gate_blocked()) return;
     if (!g_kexploit_done || !kernel_session_ready()) return;
     (void)terminus_backend_install_helper();
 }
@@ -14807,6 +14833,493 @@ static uint64_t pm_root_call(RemoteCallSession *s, int timeoutMS, const char *fn
 // can open the private ANE transport. It is passed this process's PID and
 // waits for the app to exit before bringing up its own Terminus chain, so the
 // old and new bulk sessions never overlap in one boot.
+static void pm_log_latest_helper_crash_ips(RemoteCallSession *session, pid_t childPid)
+{
+    usleep(600000);
+    BOOL ok = NO;
+    enum {
+        kChunk   = 24576,
+        kPathCap = 1024,
+        kStatOff = 1024,
+        kReadOff = 2048,
+    };
+    uint64_t rbuf = pm_root_call(session, 2000, "malloc",
+                                 (uint64_t)(kReadOff + kChunk), 0, 0, &ok);
+    if (!ok || !rbuf) return;
+
+    NSArray<NSString *> *dirs = @[
+        @"/private/var/mobile/Library/Logs/CrashReporter",
+        @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.osanalytics/Library/Logs/CrashReporter",
+        @"/private/var/logs/CrashReporter",
+    ];
+    NSString *bestPath = nil;
+    time_t bestMtime = 0;
+    time_t minSec = time(NULL) - 30;
+    for (NSString *dirPath in dirs) {
+        if (![session remoteWriteString:rbuf value:dirPath.fileSystemRepresentation]) continue;
+        uint64_t dir = pm_root_call(session, 1000, "opendir", rbuf, 0, 0, &ok);
+        if (!ok || !dir) continue;
+        for (int n = 0; n < 4000; n++) {
+            uint64_t ent = pm_root_call(session, 1000, "readdir", dir, 0, 0, &ok);
+            if (!ok || !ent) break;
+            uint8_t head[PM_DIRENT_NAME_OFF];
+            if (![session remoteRead:ent to:head size:sizeof(head)]) break;
+            uint16_t namlen = (uint16_t)(head[PM_DIRENT_NAMLEN_OFF] | (head[PM_DIRENT_NAMLEN_OFF + 1] << 8));
+            if (namlen == 0 || namlen > 255) continue;
+            char name[256];
+            if (![session remoteRead:ent + PM_DIRENT_NAME_OFF to:name size:namlen]) break;
+            name[namlen] = 0;
+            if (!strstr(name, "Cyanide") || !strstr(name, ".ips")) continue;
+            NSString *full = [dirPath stringByAppendingPathComponent:@(name)];
+            if (full.length >= kPathCap) continue;
+            if (![session remoteWriteString:rbuf value:full.fileSystemRepresentation]) continue;
+            int lrc = (int)pm_root_call(session, 1000, "lstat", rbuf, rbuf + kStatOff, 0, &ok);
+            if (!ok || lrc != 0) continue;
+            struct stat st;
+            if (![session remoteRead:rbuf + kStatOff to:&st size:sizeof(st)]) continue;
+            if (st.st_mtimespec.tv_sec >= minSec && st.st_mtimespec.tv_sec >= bestMtime) {
+                bestMtime = st.st_mtimespec.tv_sec;
+                bestPath = full;
+            }
+        }
+        pm_root_call(session, 1000, "closedir", dir, 0, 0, &ok);
+    }
+
+    if (!bestPath.length) {
+        log_user("[TERMINUS] helper crash .ips: none found (pid=%d)\n", (int)childPid);
+        pm_root_call(session, 1000, "free", rbuf, 0, 0, &ok);
+        return;
+    }
+
+    NSMutableData *raw = [NSMutableData data];
+    if ([session remoteWriteString:rbuf value:bestPath.fileSystemRepresentation]) {
+        int fd = (int)pm_root_call(session, 1000, "open", rbuf, O_RDONLY, 0, &ok);
+        if (ok && fd >= 0) {
+            uint8_t localChunk[kChunk];
+            while (raw.length < 131072) {
+                int64_t nr = (int64_t)pm_root_call(session, 2000, "read",
+                                                   (uint64_t)fd, rbuf + kReadOff,
+                                                   (uint64_t)kChunk, &ok);
+                if (!ok || nr <= 0 || nr > (int64_t)kChunk) break;
+                if (![session remoteRead:rbuf + kReadOff to:localChunk size:(uint64_t)nr]) break;
+                [raw appendBytes:localChunk length:(NSUInteger)nr];
+            }
+            pm_root_call(session, 1000, "close", (uint64_t)fd, 0, 0, &ok);
+        }
+    }
+    pm_root_call(session, 1000, "free", rbuf, 0, 0, &ok);
+
+    if (!raw.length) {
+        log_user("[TERMINUS] helper crash .ips unreadable: %s\n", bestPath.UTF8String);
+        return;
+    }
+    NSString *text = [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding];
+    NSRange nl = [text rangeOfString:@"\n"];
+    NSString *bodyStr = (nl.location != NSNotFound) ? [text substringFromIndex:nl.location + 1] : text;
+    NSDictionary *body = nil;
+    NSData *bodyData = [bodyStr dataUsingEncoding:NSUTF8StringEncoding];
+    if (bodyData) {
+        body = [NSJSONSerialization JSONObjectWithData:bodyData options:0 error:nil];
+    }
+    if ([body isKindOfClass:NSDictionary.class]) {
+        log_user("[TERMINUS] helper .ips=%s pid=%s termination=%s exception=%s asi=%s\n",
+                 bestPath.lastPathComponent.UTF8String ?: "?",
+                 [body[@"pid"] description].UTF8String ?: "?",
+                 [body[@"termination"] description].UTF8String ?: "?",
+                 [body[@"exception"] description].UTF8String ?: "?",
+                 [body[@"asi"] description].UTF8String ?: "?");
+        NSNumber *ft = body[@"faultingThread"];
+        NSArray *threads = body[@"threads"];
+        NSArray *images = body[@"usedImages"];
+        if (ft && [threads isKindOfClass:NSArray.class] &&
+            ft.unsignedIntegerValue < threads.count) {
+            NSDictionary *t = threads[ft.unsignedIntegerValue];
+            NSArray *frames = t[@"frames"];
+            NSMutableString *bt = [NSMutableString string];
+            NSUInteger cap = MIN(frames.count, (NSUInteger)12);
+            for (NSUInteger i = 0; i < cap; i++) {
+                NSDictionary *f = frames[i];
+                NSNumber *idx = f[@"imageIndex"];
+                NSString *imgName = @"?";
+                if (idx && [images isKindOfClass:NSArray.class] &&
+                    idx.unsignedIntegerValue < images.count) {
+                    imgName = images[idx.unsignedIntegerValue][@"name"] ?: @"?";
+                }
+                [bt appendFormat:@"#%lu %@ + %@ (%@)\n",
+                 (unsigned long)i, imgName, f[@"imageOffset"] ?: @"?", f[@"symbol"] ?: @"?"];
+            }
+            if (bt.length) log_user("[TERMINUS] helper bt:\n%s", bt.UTF8String);
+        }
+    } else {
+        NSString *snip = bodyStr.length > 1500 ? [bodyStr substringToIndex:1500] : bodyStr;
+        log_user("[TERMINUS] helper .ips=%s raw:\n%s\n",
+                 bestPath.lastPathComponent.UTF8String, snip.UTF8String ?: "");
+    }
+}
+
+static BOOL pm_launchd_posix_spawn_helper(RemoteCallSession *session,
+                                          NSString *executable,
+                                          NSString *socketPath,
+                                          NSString *home,
+                                          bool handoff)
+{
+    const char *exeC = executable.fileSystemRepresentation;
+    const char *sockC = socketPath.fileSystemRepresentation;
+    if (!exeC || !exeC[0] || !sockC || !sockC[0] || !home.length) return NO;
+
+    NSString *cachesDir = [home stringByAppendingPathComponent:@"Library/Caches"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:cachesDir
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+    NSString *helperLogPath = [cachesDir
+        stringByAppendingPathComponent:@"terminus-helper.log"];
+    const char *helperLogC = helperLogPath.fileSystemRepresentation;
+    if (helperLogC && helperLogC[0]) {
+        int logFd = open(helperLogC, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (logFd >= 0) close(logFd);
+    }
+
+    uid_t targetUid = getuid();
+    gid_t targetGid = getgid();
+    uid_t targetPersona = 0;
+    BOOL havePersona = NO;
+    typedef int (*kp_get_fn)(uid_t *id);
+    kp_get_fn kpGet = (kp_get_fn)dlsym(RTLD_DEFAULT, "kpersona_get");
+    if (kpGet) {
+        int kpRet = kpGet(&targetPersona);
+        if (kpRet == 0 && targetPersona != 0) havePersona = YES;
+        log_user("[TERMINUS] self identity uid=%u gid=%u persona=%u (kpersona_get=%d)\n",
+                 (unsigned)targetUid, (unsigned)targetGid,
+                 (unsigned)targetPersona, kpRet);
+    } else {
+        log_user("[TERMINUS] self identity uid=%u gid=%u (kpersona_get unavailable)\n",
+                 (unsigned)targetUid, (unsigned)targetGid);
+    }
+
+    NSString *pidStr = [NSString stringWithFormat:@"%d", (int)getpid()];
+    NSString *homeEnv = [NSString stringWithFormat:@"HOME=%@", home];
+    NSString *cfHomeEnv = [NSString stringWithFormat:@"CFFIXED_USER_HOME=%@", home];
+    NSString *tmpDir = NSTemporaryDirectory();
+    if (!tmpDir.length) tmpDir = [home stringByAppendingPathComponent:@"tmp"];
+    NSString *tmpEnv = [NSString stringWithFormat:@"TMPDIR=%@", tmpDir];
+
+    const char *arg0 = exeC;
+    const char *arg1 = "--terminus-helper";
+    const char *arg2 = sockC;
+    const char *arg3 = pidStr.UTF8String;
+    const char *arg4 = handoff ? "--handoff" : NULL;
+    const char *env0 = homeEnv.UTF8String;
+    const char *env1 = cfHomeEnv.UTF8String;
+    const char *env2 = tmpEnv.UTF8String;
+    const char *logPathStr = (helperLogC && helperLogC[0]) ? helperLogC : NULL;
+    if (!arg3 || !env0 || !env1 || !env2) return NO;
+
+    enum {
+        kOffPid         = 0,
+        kOffWaitStatus  = 4,
+        kOffSpawnAttr   = 8,
+        kOffFileActions = 16,
+        kOffPersonaLen  = 24,
+        kOffPersonaId   = 32,
+        kOffNamesCount  = 36,
+        kOffNamesPtr    = 40,
+        kOffTypesPtr    = 48,
+        kOffTypesCount  = 56,
+        kOffArgv        = 64,
+        kOffEnvp        = 112,
+        kOffStrs        = 144,
+    };
+    const char *strs[9] = { arg0, arg1, arg2, arg3, arg4, env0, env1, env2, logPathStr };
+    size_t strLens[9] = {0};
+    size_t strOffs[9] = {0};
+    size_t cursor = kOffStrs;
+    for (int i = 0; i < 9; i++) {
+        if (!strs[i]) continue;
+        strLens[i] = strlen(strs[i]) + 1;
+        strOffs[i] = cursor;
+        cursor += strLens[i];
+    }
+
+    NSMutableData *localBuf = [NSMutableData dataWithLength:cursor];
+    if (!localBuf) return NO;
+    uint8_t *bytes = localBuf.mutableBytes;
+    for (int i = 0; i < 9; i++) {
+        if (strs[i]) memcpy(bytes + strOffs[i], strs[i], strLens[i]);
+    }
+    *(uint64_t *)(bytes + kOffPersonaLen) = 1;
+
+    BOOL ok = NO;
+    uint64_t remoteBuf = pm_root_call(session, 2000, "malloc",
+                                      (uint64_t)cursor, 0, 0, &ok);
+    if (!ok || !remoteBuf) return NO;
+
+    uint64_t *argvPtrs = (uint64_t *)(bytes + kOffArgv);
+    argvPtrs[0] = remoteBuf + strOffs[0];
+    argvPtrs[1] = remoteBuf + strOffs[1];
+    argvPtrs[2] = remoteBuf + strOffs[2];
+    argvPtrs[3] = remoteBuf + strOffs[3];
+    argvPtrs[4] = arg4 ? (remoteBuf + strOffs[4]) : 0;
+    argvPtrs[5] = 0;
+
+    uint64_t *envpPtrs = (uint64_t *)(bytes + kOffEnvp);
+    envpPtrs[0] = remoteBuf + strOffs[5];
+    envpPtrs[1] = remoteBuf + strOffs[6];
+    envpPtrs[2] = remoteBuf + strOffs[7];
+    envpPtrs[3] = 0;
+
+    BOOL spawned = NO;
+    if ([session remoteWrite:remoteBuf from:bytes size:(uint64_t)cursor]) {
+        if (!havePersona) {
+            uint64_t kfRet = [session doRemoteCallStableWithTimeout:2000
+                                                       functionName:"kpersona_find"
+                                                                 x0:0
+                                                                 x1:(uint64_t)targetUid
+                                                                 x2:remoteBuf + kOffPersonaId
+                                                                 x3:remoteBuf + kOffPersonaLen
+                                                                 x4:0 x5:0 x6:0 x7:0];
+            if (remote_call_last_call_ok() && (int64_t)kfRet >= 0) {
+                uint64_t foundLen = 0;
+                uid_t foundId = 0;
+                if ([session remoteRead:remoteBuf + kOffPersonaLen to:&foundLen size:sizeof(foundLen)] &&
+                    [session remoteRead:remoteBuf + kOffPersonaId to:&foundId size:sizeof(foundId)] &&
+                    foundLen >= 1 && foundId != 0) {
+                    targetPersona = foundId;
+                    havePersona = YES;
+                    log_user("[TERMINUS] launchd kpersona_find(uid=%u) -> persona=%u\n",
+                             (unsigned)targetUid, (unsigned)targetPersona);
+                }
+            }
+        }
+
+        mach_port_name_t launchdBsPort = MACH_PORT_NULL;
+        mach_port_type_t launchdBsType = 0;
+        mach_port_t launchdSelf = MACH_PORT_NULL;
+        BOOL madeSendRight = NO;
+        mach_port_t myBootstrap = MACH_PORT_NULL;
+        if (task_get_special_port(mach_task_self_, TASK_BOOTSTRAP_PORT, &myBootstrap) == KERN_SUCCESS &&
+            myBootstrap != MACH_PORT_NULL) {
+            uint64_t bsObj = task_get_ipc_port_object(task_self(), myBootstrap);
+            uint64_t launchdProc = proc_find(1);
+            uint64_t launchdTask = launchdProc ? proc_task(launchdProc) : 0;
+            mach_port_t lSelf = (mach_port_t)pm_root_call(session, 1000, "task_self_trap",
+                                                          0, 0, 0, &ok);
+            if (ok && lSelf != MACH_PORT_NULL && bsObj && launchdTask) {
+                launchdSelf = lSelf;
+                uint64_t mnRet = [session doRemoteCallStableWithTimeout:3000
+                                                           functionName:"mach_port_names"
+                                                                     x0:(uint64_t)launchdSelf
+                                                                     x1:remoteBuf + kOffNamesPtr
+                                                                     x2:remoteBuf + kOffNamesCount
+                                                                     x3:remoteBuf + kOffTypesPtr
+                                                                     x4:remoteBuf + kOffTypesCount
+                                                                     x5:0 x6:0 x7:0];
+                if (remote_call_last_call_ok() && mnRet == KERN_SUCCESS) {
+                    uint64_t nPtr = 0, tPtr = 0;
+                    uint32_t nCnt = 0, tCnt = 0;
+                    if ([session remoteRead:remoteBuf + kOffNamesPtr to:&nPtr size:sizeof(nPtr)] &&
+                        [session remoteRead:remoteBuf + kOffNamesCount to:&nCnt size:sizeof(nCnt)] &&
+                        [session remoteRead:remoteBuf + kOffTypesPtr to:&tPtr size:sizeof(tPtr)] &&
+                        [session remoteRead:remoteBuf + kOffTypesCount to:&tCnt size:sizeof(tCnt)] &&
+                        nPtr && tPtr && nCnt > 0 && nCnt == tCnt && nCnt <= 65536) {
+                        size_t nBytes = (size_t)nCnt * sizeof(mach_port_name_t);
+                        size_t tBytes = (size_t)tCnt * sizeof(mach_port_type_t);
+                        mach_port_name_t *lNames = malloc(nBytes);
+                        mach_port_type_t *lTypes = malloc(tBytes);
+                        if (lNames && lTypes &&
+                            [session remoteRead:nPtr to:lNames size:nBytes] &&
+                            [session remoteRead:tPtr to:lTypes size:tBytes]) {
+                            kutils_find_matching_port_in_task(launchdTask, bsObj,
+                                                              lNames, lTypes, nCnt,
+                                                              &launchdBsPort, &launchdBsType);
+                            log_user("[TERMINUS] launchd bootstrap lookup ports=%u bsObj=0x%llx match=0x%x type=0x%x\n",
+                                     nCnt, (unsigned long long)bsObj, launchdBsPort, launchdBsType);
+                        }
+                        free(lNames);
+                        free(lTypes);
+                    }
+                    if (nPtr && nCnt) {
+                        pm_root_call(session, 1000, "vm_deallocate",
+                                     (uint64_t)launchdSelf, nPtr,
+                                     (uint64_t)nCnt * sizeof(mach_port_name_t), &ok);
+                    }
+                    if (tPtr && tCnt) {
+                        pm_root_call(session, 1000, "vm_deallocate",
+                                     (uint64_t)launchdSelf, tPtr,
+                                     (uint64_t)tCnt * sizeof(mach_port_type_t), &ok);
+                    }
+                }
+            }
+        }
+
+        uint64_t faPtr = 0;
+        if (logPathStr) {
+            uint64_t faInit = pm_root_call(session, 2000, "posix_spawn_file_actions_init",
+                                           remoteBuf + kOffFileActions, 0, 0, &ok);
+            if (ok && faInit == 0) {
+                uint64_t fa1 = [session doRemoteCallStableWithTimeout:2000
+                                                         functionName:"posix_spawn_file_actions_addopen"
+                                                                   x0:remoteBuf + kOffFileActions
+                                                                   x1:STDOUT_FILENO
+                                                                   x2:remoteBuf + strOffs[8]
+                                                                   x3:(uint64_t)(O_WRONLY | O_APPEND)
+                                                                   x4:0644 x5:0 x6:0 x7:0];
+                BOOL ok1 = remote_call_last_call_ok();
+                uint64_t fa2 = [session doRemoteCallStableWithTimeout:2000
+                                                         functionName:"posix_spawn_file_actions_addopen"
+                                                                   x0:remoteBuf + kOffFileActions
+                                                                   x1:STDERR_FILENO
+                                                                   x2:remoteBuf + strOffs[8]
+                                                                   x3:(uint64_t)(O_WRONLY | O_APPEND)
+                                                                   x4:0644 x5:0 x6:0 x7:0];
+                BOOL ok2 = remote_call_last_call_ok();
+                if (ok1 && ok2 && fa1 == 0 && fa2 == 0) {
+                    faPtr = remoteBuf + kOffFileActions;
+                } else {
+                    pm_root_call(session, 1000, "posix_spawn_file_actions_destroy",
+                                 remoteBuf + kOffFileActions, 0, 0, &ok);
+                }
+            }
+        }
+
+        uint64_t attrPtr = 0;
+        uint64_t attrInit = pm_root_call(session, 2000, "posix_spawnattr_init",
+                                         remoteBuf + kOffSpawnAttr, 0, 0, &ok);
+        if (ok && attrInit == 0) {
+            uid_t personaArg = havePersona ? targetPersona : 99;
+            uint64_t pRet = pm_root_call(session, 2000, "posix_spawnattr_set_persona_np",
+                                         remoteBuf + kOffSpawnAttr,
+                                         (uint64_t)personaArg,
+                                         1 /* POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE */, &ok);
+            BOOL okP = ok;
+            uint64_t uRet = pm_root_call(session, 2000, "posix_spawnattr_set_persona_uid_np",
+                                         remoteBuf + kOffSpawnAttr,
+                                         (uint64_t)targetUid, 0, &ok);
+            BOOL okU = ok;
+            uint64_t gRet = pm_root_call(session, 2000, "posix_spawnattr_set_persona_gid_np",
+                                         remoteBuf + kOffSpawnAttr,
+                                         (uint64_t)targetGid, 0, &ok);
+            BOOL okG = ok;
+            if (launchdBsPort != MACH_PORT_NULL && launchdSelf != MACH_PORT_NULL) {
+                if (!(launchdBsType & MACH_PORT_TYPE_SEND)) {
+                    uint64_t irRet = [session doRemoteCallStableWithTimeout:2000
+                                                               functionName:"mach_port_insert_right"
+                                                                         x0:(uint64_t)launchdSelf
+                                                                         x1:(uint64_t)launchdBsPort
+                                                                         x2:(uint64_t)launchdBsPort
+                                                                         x3:MACH_MSG_TYPE_MAKE_SEND
+                                                                         x4:0 x5:0 x6:0 x7:0];
+                    if (remote_call_last_call_ok() && irRet == KERN_SUCCESS) {
+                        madeSendRight = YES;
+                    } else {
+                        log_user("[TERMINUS] launchd MAKE_SEND failed ret=%llu\n",
+                                 (unsigned long long)irRet);
+                    }
+                }
+                if ((launchdBsType & MACH_PORT_TYPE_SEND) || madeSendRight) {
+                    uint64_t spRet = pm_root_call(session, 2000, "posix_spawnattr_setspecialport_np",
+                                                  remoteBuf + kOffSpawnAttr,
+                                                  (uint64_t)launchdBsPort,
+                                                  TASK_BOOTSTRAP_PORT, &ok);
+                    log_user("[TERMINUS] launchd setspecialport bootstrap=0x%x ret=%llu ok=%d\n",
+                             launchdBsPort, (unsigned long long)spRet, ok ? 1 : 0);
+                }
+            }
+            if (okP && okU && okG && pRet == 0 && uRet == 0 && gRet == 0) {
+                attrPtr = remoteBuf + kOffSpawnAttr;
+                log_user("[TERMINUS] launchd posix_spawn persona=%u uid=%u gid=%u\n",
+                         (unsigned)personaArg, (unsigned)targetUid, (unsigned)targetGid);
+            } else {
+                log_user("[TERMINUS] persona setup failed p=%llu(%d) u=%llu(%d) g=%llu(%d)\n",
+                         (unsigned long long)pRet, okP ? 1 : 0,
+                         (unsigned long long)uRet, okU ? 1 : 0,
+                         (unsigned long long)gRet, okG ? 1 : 0);
+                pm_root_call(session, 1000, "posix_spawnattr_destroy",
+                             remoteBuf + kOffSpawnAttr, 0, 0, &ok);
+            }
+        }
+
+        uint64_t spawnRet = [session doRemoteCallStableWithTimeout:4000
+                                                      functionName:"posix_spawn"
+                                                                x0:remoteBuf + kOffPid
+                                                                x1:remoteBuf + strOffs[0]
+                                                                x2:faPtr
+                                                                x3:attrPtr
+                                                                x4:remoteBuf + kOffArgv
+                                                                x5:remoteBuf + kOffEnvp
+                                                                x6:0
+                                                                x7:0];
+        BOOL callOK = remote_call_last_call_ok();
+        if (madeSendRight) {
+            (void)[session doRemoteCallStableWithTimeout:1000
+                                            functionName:"mach_port_mod_refs"
+                                                      x0:(uint64_t)launchdSelf
+                                                      x1:(uint64_t)launchdBsPort
+                                                      x2:MACH_PORT_RIGHT_SEND
+                                                      x3:(uint64_t)(int64_t)(-1)
+                                                      x4:0 x5:0 x6:0 x7:0];
+        }
+        if (attrPtr) {
+            pm_root_call(session, 1000, "posix_spawnattr_destroy",
+                         remoteBuf + kOffSpawnAttr, 0, 0, &ok);
+        }
+        if (faPtr) {
+            pm_root_call(session, 1000, "posix_spawn_file_actions_destroy",
+                         remoteBuf + kOffFileActions, 0, 0, &ok);
+        }
+
+        if (!callOK) {
+            g_pm_root_session_suspect = YES;
+            log_user("[TERMINUS] launchd posix_spawn did not complete (transport)\n");
+        } else {
+            pid_t childPid = 0;
+            if ([session remoteRead:remoteBuf + kOffPid to:&childPid size:sizeof(childPid)] &&
+                spawnRet == 0 && childPid > 1) {
+                log_user("[TERMINUS] launchd posix_spawn helper pid=%d\n", (int)childPid);
+                usleep(300000);
+                BOOL waitOK = NO;
+                int wp = (int)pm_root_call(session, 2000, "waitpid",
+                                           (uint64_t)childPid,
+                                           remoteBuf + kOffWaitStatus,
+                                           WNOHANG, &waitOK);
+                if (waitOK && wp == childPid) {
+                    int wstatus = 0;
+                    (void)[session remoteRead:remoteBuf + kOffWaitStatus
+                                           to:&wstatus size:sizeof(wstatus)];
+                    int exited = WIFEXITED(wstatus) ? 1 : 0;
+                    int ecode = exited ? WEXITSTATUS(wstatus) : -1;
+                    int signaled = WIFSIGNALED(wstatus) ? 1 : 0;
+                    int sig = signaled ? WTERMSIG(wstatus) : 0;
+                    log_user("[TERMINUS] helper pid=%d exited early status=0x%x "
+                             "(exited=%d code=%d signaled=%d sig=%d)\n",
+                             (int)childPid, wstatus, exited, ecode, signaled, sig);
+                    NSString *hlog = [NSString stringWithContentsOfFile:helperLogPath
+                                                               encoding:NSUTF8StringEncoding
+                                                                  error:nil];
+                    if (hlog.length) {
+                        if (hlog.length > 1500) {
+                            hlog = [hlog substringFromIndex:hlog.length - 1500];
+                        }
+                        log_user("[TERMINUS] helper log:\n%s\n", hlog.UTF8String);
+                    }
+                    pm_log_latest_helper_crash_ips(session, childPid);
+                    spawned = NO;
+                } else {
+                    log_user("[TERMINUS] helper pid=%d live check waitpid=%d ok=%d\n",
+                             (int)childPid, wp, waitOK ? 1 : 0);
+                    spawned = YES;
+                }
+            } else {
+                log_user("[TERMINUS] launchd posix_spawn failed ret=%llu childPid=%d\n",
+                         (unsigned long long)spawnRet, (int)childPid);
+            }
+        }
+    }
+
+    pm_root_call(session, 1000, "free", remoteBuf, 0, 0, &ok);
+    return spawned;
+}
+
 bool terminus_backend_install_helper_with_handoff(bool handoff)
 {
     if (terminus_backend_is_helper_process() ||
@@ -14862,67 +15375,100 @@ bool terminus_backend_install_helper_with_handoff(bool handoff)
 
     __block BOOL installed = NO;
     NSString *error = nil;
+    const BOOL canWriteLaunchDaemons = (access("/Library/LaunchDaemons", W_OK) == 0);
     (void)pm_with_launchd_session("install Terminus helper", &error,
         ^(RemoteCallSession *session) {
             BOOL ok = NO;
-            uint64_t content = pm_root_call(session, 2000, "malloc",
-                                            plistLength + 1, 0, 0, &ok);
-            if (!ok || !content) return;
-            if (![session remoteWriteString:content value:plistCString]) {
-                pm_root_call(session, 1000, "free", content, 0, 0, &ok);
-                return;
-            }
-            uint64_t path = pm_root_call(session, 2000, "malloc",
-                                         pathLength + 1, 0, 0, &ok);
-            if (!ok || !path) {
-                pm_root_call(session, 1000, "free", content, 0, 0, &ok);
-                return;
-            }
-            if (![session remoteWriteString:path value:plistPathCString]) {
-                pm_root_call(session, 1000, "free", path, 0, 0, &ok);
-                pm_root_call(session, 1000, "free", content, 0, 0, &ok);
-                return;
-            }
-            int fd = (int)pm_root_call(session, 2000, "open", path,
-                                       O_WRONLY | O_CREAT | O_TRUNC, 0644, &ok);
-            if (ok && fd >= 0) {
-                uint64_t wrote = pm_root_call(session, 3000, "write", fd,
-                                              content, plistLength, &ok);
-                pm_root_call(session, 1000, "close", fd, 0, 0, &ok);
-                if (ok && wrote == plistLength) {
-                    NSString *command = [NSString stringWithFormat:
-                        @"launchctl bootstrap system %@ 2>/dev/null || "
-                         "launchctl load -w %@", plistPath, plistPath];
-                    const char *commandCString = command.UTF8String;
-                    if (commandCString) {
-                        uint64_t commandBuffer = pm_root_call(session, 2000,
-                                                              "malloc",
-                                                              strlen(commandCString) + 1,
-                                                              0, 0, &ok);
-                        if (ok && commandBuffer) {
-                            if ([session remoteWriteString:commandBuffer
-                                                     value:commandCString]) {
-                                pm_root_call(session, 3000, "system",
-                                             commandBuffer, 0, 0, &ok);
-                                if (ok) installed = YES;
+            if (canWriteLaunchDaemons) {
+                uint64_t content = pm_root_call(session, 2000, "malloc",
+                                                plistLength + 1, 0, 0, &ok);
+                if (!ok || !content) return;
+                if (![session remoteWriteString:content value:plistCString]) {
+                    pm_root_call(session, 1000, "free", content, 0, 0, &ok);
+                    return;
+                }
+                uint64_t path = pm_root_call(session, 2000, "malloc",
+                                             pathLength + 1, 0, 0, &ok);
+                if (!ok || !path) {
+                    pm_root_call(session, 1000, "free", content, 0, 0, &ok);
+                    return;
+                }
+                if (![session remoteWriteString:path value:plistPathCString]) {
+                    pm_root_call(session, 1000, "free", path, 0, 0, &ok);
+                    pm_root_call(session, 1000, "free", content, 0, 0, &ok);
+                    return;
+                }
+                int fd = (int)pm_root_call(session, 2000, "open", path,
+                                           O_WRONLY | O_CREAT | O_TRUNC, 0644, &ok);
+                if (ok && fd >= 0) {
+                    uint64_t wrote = pm_root_call(session, 3000, "write", fd,
+                                                  content, plistLength, &ok);
+                    pm_root_call(session, 1000, "close", fd, 0, 0, &ok);
+                    if (ok && wrote == plistLength) {
+                        NSString *command = [NSString stringWithFormat:
+                            @"launchctl bootstrap system %@ 2>/dev/null || "
+                             "launchctl load -w %@", plistPath, plistPath];
+                        const char *commandCString = command.UTF8String;
+                        if (commandCString) {
+                            uint64_t commandBuffer = pm_root_call(session, 2000,
+                                                                  "malloc",
+                                                                  strlen(commandCString) + 1,
+                                                                  0, 0, &ok);
+                            if (ok && commandBuffer) {
+                                if ([session remoteWriteString:commandBuffer
+                                                         value:commandCString]) {
+                                    pm_root_call(session, 3000, "system",
+                                                 commandBuffer, 0, 0, &ok);
+                                    if (ok) installed = YES;
+                                }
+                                pm_root_call(session, 1000, "free", commandBuffer,
+                                             0, 0, &ok);
                             }
-                            pm_root_call(session, 1000, "free", commandBuffer,
-                                         0, 0, &ok);
                         }
                     }
                 }
+                pm_root_call(session, 1000, "free", path, 0, 0, &ok);
+                pm_root_call(session, 1000, "free", content, 0, 0, &ok);
             }
-            pm_root_call(session, 1000, "free", path, 0, 0, &ok);
-            pm_root_call(session, 1000, "free", content, 0, 0, &ok);
+
+            // Stock iOS 27 has a sealed read-only rootfs (/Library/LaunchDaemons
+            // returns EROFS). Directly spawn the helper from launchd via posix_spawn
+            // so no rootfs write is needed.
+            if (!installed) {
+                installed = pm_launchd_posix_spawn_helper(session, executable,
+                                                          socketPath, home,
+                                                          handoff);
+            }
         });
+    if (handoff) {
+        pm_teardown_fastkill_session_for_terminate("helper handoff");
+    }
     if (installed) {
-        // The helper binds its socket before starting the ANE chain. Wait for
-        // that socket so the next app launch attaches instead of racing into
-        // a second local Terminus chain.
         const char *socketCString = socketPath.fileSystemRepresentation;
-        for (int i = 0; i < 100; i++) {
-            if (socketCString && access(socketCString, F_OK) == 0) break;
-            usleep(100000);
+        NSString *portPath = [home stringByAppendingPathComponent:@"Library/Caches/h.port"];
+        const char *portCString = portPath.fileSystemRepresentation;
+        bool socketReady = false;
+        for (int i = 0; i < 600; i++) {
+            if ((socketCString && access(socketCString, F_OK) == 0) ||
+                (portCString && access(portCString, F_OK) == 0)) {
+                socketReady = true;
+                break;
+            }
+            usleep(10000);
+        }
+        if (!socketReady) {
+            log_user("[TERMINUS] helper socket did not appear at %s; staying on local session\n",
+                     socketCString ?: "?");
+            NSString *hlog = [NSString stringWithContentsOfFile:logPath
+                                                       encoding:NSUTF8StringEncoding
+                                                          error:nil];
+            if (hlog.length) {
+                if (hlog.length > 1500) {
+                    hlog = [hlog substringFromIndex:hlog.length - 1500];
+                }
+                log_user("[TERMINUS] helper log:\n%s\n", hlog.UTF8String);
+            }
+            installed = NO;
         }
     }
     printf("[TERMINUS] helper install %s (plist=%s)%s%s\n",

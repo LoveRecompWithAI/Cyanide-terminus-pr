@@ -41,6 +41,7 @@
 #import "tweaks/statbar.h"
 #import "tweaks/experimental_tweaks.h"
 #import "tweaks/nsbar.h"
+#import "tweaks/duobar.h"
 #import "tweaks/nicebarlite.h"
 #import "tweaks/axonlite.h"
 #import "tweaks/darksword_tweaks.h"
@@ -603,6 +604,15 @@ NSString * const kSettingsNSBarEnabled = @"NSBarEnabled";
 NSString * const kSettingsNSBarPosition = @"NSBarPosition";
 
 NSString * const kSettingsNiceBarLiteEnabled = @"NiceBarLiteEnabled";
+
+NSString * const kSettingsDuoBarEnabled        = @"DuoBarEnabled";
+NSString * const kSettingsDuoBarShowPercent    = @"DuoBarShowPercent";
+NSString * const kSettingsDuoBarColorMode      = @"DuoBarColorMode";
+NSString * const kSettingsDuoBarCustomColor    = @"DuoBarCustomColor";
+NSString * const kSettingsDuoBarScalePct       = @"DuoBarScalePct";
+NSString * const kSettingsDuoBarCustomPosition = @"DuoBarCustomPosition";
+NSString * const kSettingsDuoBarOffsetX        = @"DuoBarOffsetX";
+NSString * const kSettingsDuoBarOffsetY        = @"DuoBarOffsetY";
 static NSString * const kSettingsNiceBarLiteCelsius = @"NiceBarLiteCelsius";
 static NSString * const kSettingsNiceBarLiteSlotKindPrefix = @"NiceBarLiteSlotKind";
 static NSString * const kSettingsNiceBarLiteSlotSystemPrefix = @"NiceBarLiteSlotSystem";
@@ -1012,6 +1022,42 @@ static bool settings_stop_appswitchergrid_registered(BOOL springboardWillDie)
     return appswitchergrid_stop_in_session();
 }
 
+static bool settings_stop_duobar_registered(BOOL springboardWillDie)
+{
+    if (springboardWillDie) {
+        duobar_forget_remote_state();
+        return false;
+    }
+    return duobar_stop_in_session();
+}
+
+static DuoBarConfig settings_duobar_config_from_defaults(NSUserDefaults *d)
+{
+    DuoBarConfig cfg = duobar_default_config();
+    if (!d) return cfg;
+    cfg.showPercent = [d boolForKey:kSettingsDuoBarShowPercent];
+    cfg.colorMode = (int)[d integerForKey:kSettingsDuoBarColorMode];
+    NSString *hex = [d stringForKey:kSettingsDuoBarCustomColor];
+    if (hex.length) strlcpy(cfg.customHex, hex.UTF8String, sizeof(cfg.customHex));
+    NSInteger scalePct = [d integerForKey:kSettingsDuoBarScalePct];
+    if (scalePct < 50 || scalePct > 180) scalePct = 100;
+    cfg.scalePct = (int)scalePct;
+    cfg.customPosition = [d boolForKey:kSettingsDuoBarCustomPosition];
+    cfg.offsetX = (int)[d integerForKey:kSettingsDuoBarOffsetX];
+    cfg.offsetY = (int)[d integerForKey:kSettingsDuoBarOffsetY];
+    return cfg;
+}
+
+static NSString *settings_duobar_color_mode_name(NSInteger mode)
+{
+    switch ((DuoBarColorMode)mode) {
+        case DuoBarColorWhite:  return @"White";
+        case DuoBarColorBlack:  return @"Black";
+        case DuoBarColorCustom: return @"Custom";
+        default:                return @"Adaptive";
+    }
+}
+
 static bool settings_stop_floatingdock_registered(BOOL springboardWillDie)
 {
     if (springboardWillDie) {
@@ -1170,6 +1216,8 @@ static void settings_each_springboard_cleanup_entry(void (^block)(const Settings
         { kSettingsAxonLiteEnabled, "Axon Lite", settings_request_axonlite_stop, settings_stop_axonlite_registered, axonlite_forget_remote_state, settings_axonlite_running, YES, YES },
         // BOTH NO: a one-time method swap that lives in SpringBoard on its own.
         { kSettingsAppSwitcherGridEnabled, "App Switcher Grid", NULL, settings_stop_appswitchergrid_registered, appswitchergrid_forget_remote_state, NULL, NO, NO },
+        // BOTH NO: one-shot native in-SpringBoard DuoBar overlay + stock right-cluster glyph hide.
+        { kSettingsDuoBarEnabled, "DuoBar", NULL, settings_stop_duobar_registered, duobar_forget_remote_state, NULL, NO, NO },
         // BOTH NO, like Hide Labels: the iPad Dock lives in SpringBoard on its
         // own and doesn't need the RemoteCall session pinned open (which left
         // the hijacked thread in SpringBoard; killing Cyanide then crashed it
@@ -9333,6 +9381,18 @@ static BOOL settings_key_is_appswitchergrid(NSString *key)
     return [key isEqualToString:kSettingsAppSwitcherGridEnabled];
 }
 
+static BOOL settings_key_is_duobar(NSString *key)
+{
+    return [key isEqualToString:kSettingsDuoBarEnabled] ||
+           [key isEqualToString:kSettingsDuoBarShowPercent] ||
+           [key isEqualToString:kSettingsDuoBarColorMode] ||
+           [key isEqualToString:kSettingsDuoBarCustomColor] ||
+           [key isEqualToString:kSettingsDuoBarScalePct] ||
+           [key isEqualToString:kSettingsDuoBarCustomPosition] ||
+           [key isEqualToString:kSettingsDuoBarOffsetX] ||
+           [key isEqualToString:kSettingsDuoBarOffsetY];
+}
+
 static BOOL settings_key_is_floatingdock(NSString *key)
 {
     return [key isEqualToString:kSettingsFloatingDockEnabled];
@@ -10128,6 +10188,41 @@ static void settings_schedule_live_apply_for_key(NSString *key)
         return;
     }
 
+    if (settings_key_is_duobar(key)) {
+        if ([d boolForKey:kSettingsDuoBarEnabled] && g_springboard_rc_ready) {
+            DuoBarConfig cfg = settings_duobar_config_from_defaults(d);
+            dispatch_async(dispatch_get_global_queue(0, 0), ^{
+                @synchronized (settings_rc_lock()) {
+                    if (settings_cleanup_in_progress() ||
+                        ![d boolForKey:kSettingsDuoBarEnabled] ||
+                        !g_springboard_rc_ready) return;
+                    bool ok = duobar_apply_in_session(cfg);
+                    settings_mark_tweak_applied(kSettingsDuoBarEnabled,
+                                                ok && [d boolForKey:kSettingsDuoBarEnabled]);
+                    printf("[SETTINGS] live DuoBar apply result=%d\n", ok);
+                }
+                settings_notify_package_queue_changed_async();
+            });
+        } else if ([d boolForKey:kSettingsDuoBarEnabled] &&
+                   (terminus_backend_is_helper_client() || duobar_live_config_enabled())) {
+            duobar_save_live_config(true, settings_duobar_config_from_defaults(d));
+        } else if (![d boolForKey:kSettingsDuoBarEnabled]) {
+            settings_mark_tweak_applied(kSettingsDuoBarEnabled, NO);
+            settings_notify_package_queue_changed_async();
+            duobar_save_live_config(false, duobar_default_config());
+            if (g_springboard_rc_ready) {
+                dispatch_async(dispatch_get_global_queue(0, 0), ^{
+                    @synchronized (settings_rc_lock()) {
+                        if (g_springboard_rc_ready) duobar_stop_in_session();
+                    }
+                });
+            } else {
+                duobar_forget_remote_state();
+            }
+        }
+        return;
+    }
+
     if ([key isEqualToString:kSettingsLiveWPVideoPath]) {
         settings_notify_package_queue_changed_async();
         return;
@@ -10489,6 +10584,15 @@ void settings_register_defaults(void)
         kSettingsNSBarEnabled: @NO,
         kSettingsNSBarPosition: @(NSBarPositionTopLeft),
 
+        kSettingsDuoBarEnabled:        @NO,
+        kSettingsDuoBarShowPercent:    @YES,
+        kSettingsDuoBarColorMode:      @(DuoBarColorAdaptive),
+        kSettingsDuoBarCustomColor:    @"#FFFFFF",
+        kSettingsDuoBarScalePct:       @100,
+        kSettingsDuoBarCustomPosition: @NO,
+        kSettingsDuoBarOffsetX:        @0,
+        kSettingsDuoBarOffsetY:        @0,
+
         kSettingsNiceBarLiteEnabled: @NO,
         kSettingsNiceBarLiteCelsius: @YES,
         kSettingsNiceBarLiteLayoutTopSideInset: @0,
@@ -10780,6 +10884,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             BOOL statBarEnabled = [d boolForKey:kSettingsStatBarEnabled];
             BOOL nsBarEnabled = [d boolForKey:kSettingsNSBarEnabled];
             BOOL niceBarLiteEnabled = [d boolForKey:kSettingsNiceBarLiteEnabled];
+            BOOL duoBarEnabled = [d boolForKey:kSettingsDuoBarEnabled];
             BOOL axonLiteEnabled = [d boolForKey:kSettingsAxonLiteEnabled];
             BOOL appSwitcherGridEnabled = [d boolForKey:kSettingsAppSwitcherGridEnabled];
             BOOL floatingDockEnabled = [d boolForKey:kSettingsFloatingDockEnabled];
@@ -10795,6 +10900,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             BOOL runStatBar = settings_enabled_tweak_should_run(d, kSettingsStatBarEnabled, springBoardPendingOnly);
             BOOL runNSBar = settings_enabled_tweak_should_run(d, kSettingsNSBarEnabled, springBoardPendingOnly);
             BOOL runNiceBarLite = settings_enabled_tweak_should_run(d, kSettingsNiceBarLiteEnabled, springBoardPendingOnly);
+            BOOL runDuoBar = settings_enabled_tweak_should_run(d, kSettingsDuoBarEnabled, springBoardPendingOnly);
             BOOL runAxonLite = settings_enabled_tweak_should_run(d, kSettingsAxonLiteEnabled, springBoardPendingOnly);
             BOOL runAppSwitcherGrid = settings_enabled_tweak_should_run(d, kSettingsAppSwitcherGridEnabled, springBoardPendingOnly);
             BOOL runFloatingDock = settings_enabled_tweak_should_run(d, kSettingsFloatingDockEnabled, springBoardPendingOnly);
@@ -10845,7 +10951,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                 forceSpringBoardRefresh = NO;
                 if (runCarPlaySiri) resetPowercuff = NO;
             }
-            BOOL needsSpringBoardWork = runSBTools || runSBC || runDarkTweaks || runStatBar || runNSBar || runNiceBarLite || runAxonLite || runGravityLite || runLayoutExtras || restoreLayoutExtras || runAppSwitcherGrid || runFloatingDock || runLockedPreviews || relockPreviews || runAutoClose || runCarrierAlias || runThemer || runSnowBoardLite || runLiveWP || runStageStrip || runFastLockXLite || runQuickLoader || runRepoTweaks || cleanupDisabledSpringBoardTweaks || undoDarkTweaks;
+            BOOL needsSpringBoardWork = runSBTools || runSBC || runDarkTweaks || runStatBar || runNSBar || runNiceBarLite || runDuoBar || runAxonLite || runGravityLite || runLayoutExtras || restoreLayoutExtras || runAppSwitcherGrid || runFloatingDock || runLockedPreviews || relockPreviews || runAutoClose || runCarrierAlias || runThemer || runSnowBoardLite || runLiveWP || runStageStrip || runFastLockXLite || runQuickLoader || runRepoTweaks || cleanupDisabledSpringBoardTweaks || undoDarkTweaks;
             BOOL needsSpringBoard = needsSpringBoardWork || forceSpringBoardRefresh;
             if (oneConnection && needsSpringBoard && (runPowercuff || resetPowercuff)) {
                 runPowercuff = NO;
@@ -10878,6 +10984,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             if (runStatBar) total++;
             if (runNSBar) total++;
             if (runNiceBarLite) total++;
+            if (runDuoBar) total++;
             if (runAxonLite) total++;
             if (runGravityLite) total++;
             if (runAppSwitcherGrid) total++;
@@ -10902,6 +11009,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             if (runStatBar) [enabledTweaks addObject:@"statbar"];
             if (runNSBar) [enabledTweaks addObject:@"nsbar"];
             if (runNiceBarLite) [enabledTweaks addObject:@"nicebar"];
+            if (runDuoBar) [enabledTweaks addObject:@"duobar"];
             if (runAxonLite) [enabledTweaks addObject:@"axon"];
             if (runAppSwitcherGrid) [enabledTweaks addObject:@"app-switcher-grid"];
             if (runFloatingDock) [enabledTweaks addObject:@"ipad-dock"];
@@ -11741,6 +11849,25 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                         if (!ok) [runWarnings addObject:@"App Switcher Grid"];
                     } else if (!appSwitcherGridEnabled) {
                         appswitchergrid_stop_in_session();
+                    }
+
+                    if ((sessionLost = settings_run_session_lost_locked())) {
+                        runCompletionMessage = sessionLost;
+                        return;
+                    }
+                    if (runDuoBar) {
+                        settings_progress(&step, total, "Applying DuoBar");
+                        DuoBarConfig cfg = settings_duobar_config_from_defaults(d);
+                        bool ok = duobar_apply_in_session(cfg);
+                        settings_mark_tweak_applied(kSettingsDuoBarEnabled,
+                                                    ok && [d boolForKey:kSettingsDuoBarEnabled]);
+                        printf("[SETTINGS] DuoBar result=%d\n", ok);
+                        log_user("%s DuoBar %s.\n",
+                                 ok ? "[OK]" : "[WARN]",
+                                 ok ? "applied" : "did not apply cleanly");
+                        if (!ok) [runWarnings addObject:@"DuoBar"];
+                    } else if (!duoBarEnabled && settings_tweak_is_applied(kSettingsDuoBarEnabled)) {
+                        duobar_stop_in_session();
                     }
 
                     if ((sessionLost = settings_run_session_lost_locked())) {
@@ -17425,6 +17552,41 @@ static NSUInteger settings_tab_index_for_title(UITabBarController *tab, NSString
     ];
 }
 
+- (NSArray<NSDictionary *> *)duoBarRows
+{
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSInteger mode = [d integerForKey:kSettingsDuoBarColorMode];
+    NSString *hex = [d stringForKey:kSettingsDuoBarCustomColor] ?: @"#FFFFFF";
+    BOOL applied = settings_tweak_is_applied(kSettingsDuoBarEnabled);
+    NSMutableArray<NSDictionary *> *rows = [NSMutableArray arrayWithArray:@[
+        @{ @"kind": @"info",
+           @"title": applied ? @"Status: Active" : @"Status: Stock",
+           @"subtitle": @"One-shot iPhone Duo circular indicator in SpringBoard (battery ring, Wi-Fi/airplane, cellular dots). Respring always restores stock." },
+        @{ @"kind": @"toggle", @"key": kSettingsDuoBarShowPercent, @"title": @"Battery Percentage" },
+        @{ @"kind": @"info",
+           @"title": @"Color Mode",
+           @"subtitle": settings_duobar_color_mode_name(mode) },
+        @{ @"kind": @"button", @"title": @"Choose Color Mode…", @"action": @"duobar-color-mode" },
+    ]];
+    if (mode == DuoBarColorCustom) {
+        [rows addObject:@{ @"kind": @"button",
+                           @"title": [NSString stringWithFormat:@"Custom Hex (%@)…", hex],
+                           @"action": @"duobar-custom-color" }];
+    }
+    [rows addObjectsFromArray:@[
+        @{ @"kind": @"slider", @"key": kSettingsDuoBarScalePct,
+           @"title": @"Scale", @"min": @50, @"max": @180, @"step": @5, @"unit": @"%", @"default": @100 },
+        @{ @"kind": @"toggle", @"key": kSettingsDuoBarCustomPosition, @"title": @"Custom Position" },
+        @{ @"kind": @"slider", @"key": kSettingsDuoBarOffsetX,
+           @"title": @"Horizontal Offset", @"min": @(-60), @"max": @60, @"step": @1, @"unit": @"pt", @"default": @0 },
+        @{ @"kind": @"slider", @"key": kSettingsDuoBarOffsetY,
+           @"title": @"Vertical Offset", @"min": @(-30), @"max": @30, @"step": @1, @"unit": @"pt", @"default": @0 },
+        @{ @"kind": @"button", @"title": @"Reset to Defaults", @"action": @"duobar-reset" },
+        @{ @"kind": @"button", @"title": @"Restore Stock Status Bar", @"action": @"duobar-restore", @"destructive": @YES },
+    ]];
+    return rows;
+}
+
 - (NSArray<NSDictionary *> *)nicebarLiteRows
 {
     return @[
@@ -17969,6 +18131,10 @@ static const NSInteger kPasscodePreviewRow = 1;
                                                                        (long)[d integerForKey:kSettingsStatBarRefreshRateSec]]}];
     } else if (section == SectionNSBar) {
         [out addObject:@{@"title": @"Position", @"value": settings_nsbar_position_name([d integerForKey:kSettingsNSBarPosition])}];
+    } else if (section == SectionDuoBar) {
+        [out addObject:@{@"title": @"Battery %", @"value": [d boolForKey:kSettingsDuoBarShowPercent] ? @"On" : @"Off"}];
+        [out addObject:@{@"title": @"Color",     @"value": settings_duobar_color_mode_name([d integerForKey:kSettingsDuoBarColorMode])}];
+        [out addObject:@{@"title": @"Scale",     @"value": [NSString stringWithFormat:@"%ld%%", (long)[d integerForKey:kSettingsDuoBarScalePct]]}];
     } else if (section == SectionNiceBarLite) {
         for (NSInteger i = 0; i < NiceBarLiteSlotCount; i++) {
             NSInteger kind = [d integerForKey:settings_nicebar_key(kSettingsNiceBarLiteSlotKindPrefix, i)];
@@ -18050,6 +18216,7 @@ static const NSInteger kPasscodePreviewRow = 1;
         case SectionStatBar:   return self.statbarRows;
         case SectionNSBar:     return self.nsbarRows;
         case SectionNiceBarLite: return self.nicebarLiteRows;
+        case SectionDuoBar:    return self.duoBarRows;
         case SectionAxonLite:  return self.axonLiteRows;
         case SectionAppSwitcherGrid: return self.appSwitcherGridRows;
         case SectionFloatingDock: return self.floatingDockRows;
@@ -18089,6 +18256,7 @@ static const NSInteger kPasscodePreviewRow = 1;
         @{ @"title": @"StatBar",            @"icon": @"thermometer.medium",                  @"color": [UIColor systemRedColor],    @"section": @(SectionStatBar) },
         @{ @"title": @"NSBar",              @"icon": @"network",                             @"color": [UIColor systemBlueColor],   @"section": @(SectionNSBar) },
         @{ @"title": @"NiceBar Lite",       @"icon": @"textformat.size",                     @"color": [UIColor systemTealColor],   @"section": @(SectionNiceBarLite) },
+        @{ @"title": @"DuoBar",             @"icon": @"circle.dashed.inset.filled",          @"color": [UIColor systemGreenColor],  @"section": @(SectionDuoBar) },
         @{ @"title": @"Axon Lite",          @"icon": @"bell.badge.fill",                     @"color": [UIColor systemRedColor],    @"section": @(SectionAxonLite) },
 #if CYANIDE_EXPERIMENTAL_TWEAKS_AVAILABLE
         @{ @"title": @"FastLockX Lite",     @"icon": @"lock.open.fill",                      @"color": [UIColor systemGreenColor],  @"section": @(SectionFastLockXLite) },
@@ -18537,6 +18705,9 @@ static BOOL settings_is_mte_hidden_tool(NSDictionary *row)
     }
     if (s == SectionNiceBarLite) {
         return @"Tap a box to choose what it shows. NiceBar Lite places plain text in the configured status-bar slots around the notch or Dynamic Island, including the bottom center position. Weather is fetched from your current location through Open-Meteo and follows the Celsius toggle.";
+    }
+    if (s == SectionDuoBar) {
+        return @"iPhone Duo-style circular status indicator ported from 34306/DuoBar. Combines battery ring, Wi-Fi / Airplane Mode, and cellular dots into one circle and hides the stock right-side icons in SpringBoard. Runs natively inside SpringBoard without keeping a live session open.";
     }
     if (s == SectionAxonLite) {
         return @"RemoteCall-only Axon port. It uses a live app-side loop rather than substrate hooks, so it lasts for the active Cyanide SpringBoard session.";
@@ -20298,6 +20469,60 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
         }]];
     }
     [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    settings_present_controller(ac, self);
+}
+
+- (void)presentDuoBarColorModePicker
+{
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"DuoBar Color Mode"
+                                                                message:@"Adaptive matches the current SpringBoard status bar tint."
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSNumber *> *modes = @[
+        @(DuoBarColorAdaptive),
+        @(DuoBarColorWhite),
+        @(DuoBarColorBlack),
+        @(DuoBarColorCustom),
+    ];
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSInteger current = [d integerForKey:kSettingsDuoBarColorMode];
+    for (NSNumber *number in modes) {
+        NSInteger mode = number.integerValue;
+        NSString *title = settings_duobar_color_mode_name(mode);
+        if (mode == current) title = [title stringByAppendingString:@" ✓"];
+        [ac addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
+            [d setInteger:mode forKey:kSettingsDuoBarColorMode];
+            [d synchronize];
+            settings_schedule_live_apply_for_key(kSettingsDuoBarColorMode);
+            [self reloadSectionOrAll:SectionDuoBar];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    settings_present_controller(ac, self);
+}
+
+- (void)presentDuoBarCustomColorEditor
+{
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSString *current = [d stringForKey:kSettingsDuoBarCustomColor] ?: @"#FFFFFF";
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Custom Hex Color"
+                                                                message:@"Enter #RRGGBB or #AARRGGBB."
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = current;
+        tf.placeholder = @"#FFFFFF";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
+        NSString *raw = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!raw.length) raw = @"#FFFFFF";
+        if (![raw hasPrefix:@"#"]) raw = [@"#" stringByAppendingString:raw];
+        [d setObject:raw forKey:kSettingsDuoBarCustomColor];
+        [d synchronize];
+        settings_schedule_live_apply_for_key(kSettingsDuoBarCustomColor);
+        [self reloadSectionOrAll:SectionDuoBar];
+    }]];
     settings_present_controller(ac, self);
 }
 
@@ -23383,6 +23608,54 @@ void cyanide_present_contact(UIViewController *host)
         NSDictionary *row = [self rowsForSection:indexPath.section][indexPath.row];
         if ([row[@"action"] isEqualToString:@"nsbar-position"]) {
             [self presentNSBarPositionPicker];
+        }
+        return;
+    }
+
+    if (indexPath.section == SectionDuoBar) {
+        NSDictionary *row = [self rowsForSection:indexPath.section][indexPath.row];
+        NSString *action = row[@"action"];
+        if ([action isEqualToString:@"duobar-color-mode"]) {
+            [self presentDuoBarColorModePicker];
+        } else if ([action isEqualToString:@"duobar-custom-color"]) {
+            [self presentDuoBarCustomColorEditor];
+        } else if ([action isEqualToString:@"duobar-reset"]) {
+            NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+            [d setBool:YES forKey:kSettingsDuoBarShowPercent];
+            [d setInteger:DuoBarColorAdaptive forKey:kSettingsDuoBarColorMode];
+            [d setObject:@"#FFFFFF" forKey:kSettingsDuoBarCustomColor];
+            [d setInteger:100 forKey:kSettingsDuoBarScalePct];
+            [d setBool:NO forKey:kSettingsDuoBarCustomPosition];
+            [d setInteger:0 forKey:kSettingsDuoBarOffsetX];
+            [d setInteger:0 forKey:kSettingsDuoBarOffsetY];
+            [d synchronize];
+            settings_schedule_live_apply_for_key(kSettingsDuoBarShowPercent);
+            [self reloadSectionOrAll:SectionDuoBar];
+        } else if ([action isEqualToString:@"duobar-restore"]) {
+            NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+            [d setBool:NO forKey:kSettingsDuoBarEnabled];
+            [d synchronize];
+            settings_mark_tweak_applied(kSettingsDuoBarEnabled, NO);
+            settings_notify_package_queue_changed_async();
+            duobar_save_live_config(false, duobar_default_config());
+            if (!g_springboard_rc_ready) {
+                duobar_forget_remote_state();
+                log_user("[DUOBAR] Disabled. Respring to restore the stock status bar if DuoBar is currently visible.\n");
+                [self reloadSectionOrAll:SectionDuoBar];
+                return;
+            }
+            dispatch_async(dispatch_get_global_queue(0, 0), ^{
+                @synchronized (settings_rc_lock()) {
+                    if (settings_cleanup_in_progress() || !g_springboard_rc_ready) return;
+                    bool ok = duobar_stop_in_session();
+                    log_user("%s DuoBar restore %s.\n",
+                             ok ? "[OK]" : "[WARN]",
+                             ok ? "completed" : "did not find an active overlay; respring restores stock");
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self reloadSectionOrAll:SectionDuoBar];
+                });
+            });
         }
         return;
     }

@@ -64,6 +64,7 @@ static BOOL gMockDismissedKeybagAuth = NO;
 static BOOL gMockDidDismissScreenOn = NO;
 static BOOL gMockScreenOff = NO;
 #define SHARED + (instancetype)sharedInstance { static id s; if (!s) s = [self new]; return s; }
+#if defined(JSC_AUTO_SCROLL) || defined(JSC_IOS27_LAYOUT)
 @interface SBDashBoardLockScreenEnvironment : NSObject @end
 @implementation SBDashBoardLockScreenEnvironment SHARED
 - (BOOL)isAuthenticated { return gMockAuthed; }
@@ -107,6 +108,7 @@ static void mockOpenNotificationCenter(void) {
     [[NSNotificationCenter defaultCenter] postNotificationName:@"SBLockScreenUIDidLockNotification" object:nil];
     [[NSNotificationCenter defaultCenter] postNotificationName:@"SBCoverSheetDidPresentNotification" object:nil];
 }
+#endif
 #if defined(JSC_AUTO_SCROLL)
 @interface SBFUserAuthenticationController : NSObject @end
 @implementation SBFUserAuthenticationController SHARED
@@ -143,8 +145,10 @@ static void mockOpenNotificationCenter(void) {
 - (BOOL)isUILocked { return gMockLocked; }
 - (BOOL)isLockScreenVisible { return gMockLocked; }
 - (BOOL)isUIUnlocking { return NO; }
+#if defined(JSC_AUTO_SCROLL) || defined(JSC_IOS27_LAYOUT)
 - (id)coverSheetViewController { return [CSCoverSheetViewController sharedInstance]; }
 - (id)lockScreenEnvironment { return [SBDashBoardLockScreenEnvironment sharedInstance]; }
+#endif
 #ifdef JSC_IOS27_LAYOUT
 - (id)biometricAuthenticationCoordinator { return [SBLockScreenBiometricAuthenticationCoordinator sharedInstance]; }
 - (BOOL)biometricAuthenticationCoordinator:(id)coord requestsUnlockWithIntent:(long long)intent {

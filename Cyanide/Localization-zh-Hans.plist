@@ -7490,6 +7490,44 @@ The effects are from Cylinder by Reed Weichler and Ryan Nair (MIT License), by t
 运行结束前，请保持 Cyanide 打开且屏幕点亮。效果仅在内存中生效，注销后会失效，直到下次运行 Cyanide。
 
 这些效果来自 Reed Weichler 和 Ryan Nair 的 Cylinder（MIT 许可证），各效果的作者见列表。根据滚动位置播放效果是 ossieandco 的创意 (lara-f2)。</string>
+		<key>DuoBar</key>
+		<string>DuoBar</string>
+		<key>One-shot iPhone Duo circular indicator in SpringBoard (battery ring, Wi-Fi/airplane, cellular dots). Respring always restores stock.</key>
+		<string>在 SpringBoard 中显示一次性 iPhone Duo 圆形状态指示器（电池圆环、无线局域网/飞行模式图标和蜂窝信号圆点）。注销后始终恢复系统默认状态栏。</string>
+		<key>Battery Percentage</key>
+		<string>电池百分比</string>
+		<key>Color Mode</key>
+		<string>颜色模式</string>
+		<key>Choose Color Mode…</key>
+		<string>选择颜色模式…</string>
+		<key>Custom Hex (%@)…</key>
+		<string>自定义十六进制颜色（%@）…</string>
+		<key>Scale</key>
+		<string>缩放比例</string>
+		<key>Custom Position</key>
+		<string>自定义位置</string>
+		<key>Horizontal Offset</key>
+		<string>水平偏移</string>
+		<key>Vertical Offset</key>
+		<string>垂直偏移</string>
+		<key>Restore Stock Status Bar</key>
+		<string>恢复系统默认状态栏</string>
+		<key>DuoBar Color Mode</key>
+		<string>DuoBar 颜色模式</string>
+		<key>Adaptive matches the current SpringBoard status bar tint.</key>
+		<string>自适应模式会自动匹配当前 SpringBoard 状态栏色调。</string>
+		<key>Custom Hex Color</key>
+		<string>自定义十六进制颜色</string>
+		<key>Enter #RRGGBB or #AARRGGBB.</key>
+		<string>请输入 #RRGGBB 或 #AARRGGBB。</string>
+		<key>iPhone Duo-style circular status indicator</key>
+		<string>iPhone Duo 风格圆形状态指示器</string>
+		<key>Combines battery level, charging/low-power ring colors, Wi-Fi strength (or Airplane Mode), and cellular signal dots into one iPhone Duo-style circle in the SpringBoard status bar, hiding the stock right-side icons.
+
+Configure battery percentage, color mode, custom hex, scale, and position in Settings. Ported from 34306/DuoBar.</key>
+		<string>将电池电量、充电/低电量圆环颜色、无线局域网信号（或飞行模式）与蜂窝信号圆点合并为 SpringBoard 状态栏中的单个 iPhone Duo 风格圆环，并隐藏系统右侧原有图标。
+
+可在“设置”中调整电池百分比、颜色模式、自定义十六进制颜色、缩放比例与位置。移植自 34306/DuoBar。</string>
 	</dict>
 </dict>
 </plist>

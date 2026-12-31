@@ -1,0 +1,62 @@
+name: Build Cyanide IPA (arm64e)
+
+on:
+  push:
+    branches: [ main, beta9-duobar-helper ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Select latest Xcode 26
+        run: |
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          XCODE_APP="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$XCODE_APP" ]; then
+            XCODE_APP="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -n "$XCODE_APP" ]; then
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Run Python and macOS unit tests
+        run: |
+          python3 tests/ios27-duobar/test_duobar.py -v
+          python3 tests/localization-zh/test_chinese.py
+          python3 scripts/tests/localization/test_language_pack.py
+          python3 tests/ios27-carplay-siri/test_carplay_siri.py -v
+          python3 tests/ios27-a13-legacy/test_a13_legacy.py
+          python3 tests/springboard-session-gate/test_springboard_session_gate.py
+          python3 tests/terminus-rc-layout/test_rc_layout.py
+          python3 tests/ios27-rc-speed/test_rc_speed.py
+          python3 tests/ios27-needs-restart/test_needs_restart.py
+          python3 tests/ios27-file-access/test_file_access.py
+          python3 tests/ios27-pac-fallback/test_no_pac_fallback.py
+          python3 tests/fastlockx-lite/test_screen_on_rename.py
+
+      - name: Build Cyanide IPA (arm64e)
+        run: |
+          chmod +x build.sh scripts/build.sh scripts/gen-changelog.sh
+          ARCHS=arm64e ./build.sh
+          ls -la build/
+
+      - name: Verify arm64e binary architecture
+        run: |
+          APP_BIN="$(find build/DerivedData/Build/Products/Release-iphoneos/Cyanide.app -maxdepth 1 -name Cyanide -type f)"
+          file "$APP_BIN"
+          lipo -info "$APP_BIN"
+
+      - name: Upload Cyanide arm64e IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cyanide-arm64e-ipa
+          path: build/Cyanide-*.ipa

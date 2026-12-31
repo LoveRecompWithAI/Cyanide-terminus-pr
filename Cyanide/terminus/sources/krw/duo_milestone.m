@@ -1229,6 +1229,17 @@ static BOOL RCResolveProcPairByPID(pid_t firstPID, pid_t secondPID,
     return NO;
 }
 
+static BOOL RCProcCommMatchesWanted(const char *comm, size_t commMaxChars,
+                                    const char *wanted) {
+    if (!comm || !wanted) return NO;
+    if (strcmp(comm, wanted) == 0) return YES;
+    // XNU proc.p_comm holds MAXCOMLEN (16) bytes including NUL (15 chars).
+    size_t commLen = strnlen(comm, commMaxChars);
+    size_t wantedLen = strlen(wanted);
+    return (commLen >= 15 && wantedLen > commLen &&
+            strncmp(comm, wanted, commLen) == 0);
+}
+
 /* Walks p_list.le_next from `start` looking for p_comm == wanted.  Returns
  * YES when found; *walked says how many procs were visited.  A read error
  * stops the walk and is reported through `error`. */
@@ -1247,7 +1258,7 @@ static BOOL RCWalkProcListForName(const char *wanted, uint64_t start,
             !RCRead32(proc + o->proc_pid, &pid, error, @"proc.p_pid")) {
             break;
         }
-        if (strncmp(name, wanted, sizeof(name) - 1) == 0) {
+        if (RCProcCommMatchesWanted(name, sizeof(name) - 1, wanted)) {
             *procOut = proc;
             if (pidOut) *pidOut = (pid_t)pid;
             if (walked) *walked = index + 1;
@@ -11947,7 +11958,7 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
                 RCRead(targetProc + o->proc_name, hintName,
                        sizeof(hintName) - 1, &hintNameError,
                        @"target PID hint proc name") &&
-                strcmp(hintName, wantedName) == 0;
+                RCProcCommMatchesWanted(hintName, sizeof(hintName) - 1, wantedName);
             if (!hintNameOK) {
                 RCLog(gRCProcFindLogger,
                       @"RC DUO PROC-FIND hint pid=%d was not %s — falling back to name walk",
@@ -12543,7 +12554,7 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
      * servicing the port long enough to prove that SpringBoard actually left
      * exception delivery instead of declaring success and causing a respring. */
     RCDuoExceptionMessage repeatedException = {0};
-    if (RCWaitException(exceptionPort, &repeatedException, 750, NULL,
+    if (RCWaitException(exceptionPort, &repeatedException, 400, NULL,
                         @"SpringBoard restore verification")) {
         returnException = repeatedException;
         returnExceptionReceived = YES;
@@ -12672,9 +12683,13 @@ cleanup:
     }
 
     // Upstream's normal successful teardown clears the live action through
-    // XNU with a null port and verifies the selected action entries. Only fall
-    // back to the reboot latch when that proof is unavailable or fails.
-    if (actionsMayBeInstalled && success && !targetGone && !targetParked &&
+    // XNU with a null port and verifies the selected action entries. Also clear
+    // when the pre-trap wait timed out before any exception landed and the TRO
+    // restore disarmed AST cleanly, so an idle target does not poison the rest
+    // of the boot with reboot_required=1.
+    if (actionsMayBeInstalled &&
+        (success || (!firstExceptionReceived && !returnExceptionReceived)) &&
+        dummyMutexSafe && !targetGone && !targetParked &&
         !injectionPatched && !gRCDuoHelperQuarantined) {
         NSError *clearError = nil;
         if (RCClearTargetExceptionAction(

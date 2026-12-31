@@ -7528,6 +7528,12 @@ Configure battery percentage, color mode, custom hex, scale, and position in Set
 		<string>将电池电量、充电/低电量圆环颜色、无线局域网信号（或飞行模式）与蜂窝信号圆点合并为 SpringBoard 状态栏中的单个 iPhone Duo 风格圆环，并隐藏系统右侧原有图标。
 
 可在“设置”中调整电池百分比、颜色模式、自定义十六进制颜色、缩放比例与位置。移植自 34306/DuoBar。</string>
+		<key>Disable Today View</key>
+		<string>停用今天视图</string>
+		<key>Remove the left Widgets page</key>
+		<string>移除主屏幕左侧的小组件页面</string>
+		<key>Removes the Today View widgets page to the left of your first Home Screen page. Swiping right on the first page becomes a no-op. Turn it off to bring the page back; a respring also does.</key>
+		<string>移除主屏幕第一页左侧的“今天视图”小组件页面，向右轻扫第一页将不再切换过去。关闭此开关即可恢复该页面，注销也会恢复。</string>
 	</dict>
 </dict>
 </plist>

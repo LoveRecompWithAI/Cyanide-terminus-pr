@@ -42,6 +42,8 @@ jobs:
           python3 tests/ios27-file-access/test_file_access.py
           python3 tests/ios27-pac-fallback/test_no_pac_fallback.py
           python3 tests/fastlockx-lite/test_screen_on_rename.py
+          python3 tests/page-dots/test_page_dots.py
+          python3 tests/today-view/test_today_view.py
 
       - name: Build Cyanide IPA (arm64e)
         run: |

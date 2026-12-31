@@ -108,6 +108,7 @@ extern NSString * const kSettingsCarPlayWithoutSiriEnabled;
 extern NSString * const kSettingsPowercuffLevel;
 
 extern NSString * const kSettingsDSDisableAppLibrary;
+extern NSString * const kSettingsDSDisableTodayView;
 extern NSString * const kSettingsDSDisableIconFlyIn;
 extern NSString * const kSettingsDSHideNewAppDots;
 extern NSString * const kSettingsDSHideDockBackground;

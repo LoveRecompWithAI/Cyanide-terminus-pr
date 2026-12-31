@@ -9,6 +9,7 @@
 #import <stdint.h>
 
 bool darksword_tweak_disable_app_library_in_session(void);
+bool darksword_tweak_disable_today_view_in_session(void);
 bool darksword_tweak_disable_icon_fly_in_in_session(void);
 bool darksword_tweak_zero_wake_animation_in_session(void);
 bool darksword_tweak_zero_backlight_fade_in_session(void);
@@ -46,6 +47,7 @@ long long darksword_tweak_read_lockscreen_duration_in_session(void);
 // Fade share one) is put back only when the last of them is undone.
 typedef enum {
     DSTweakAppLibrary = 0,
+    DSTweakTodayView,
     DSTweakIconFlyIn,
     DSTweakNewAppDots,
     DSTweakWakeAnimation,

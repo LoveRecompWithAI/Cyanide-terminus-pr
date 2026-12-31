@@ -142,6 +142,17 @@ int main(void) { @autoreleasepool {
         fprintf(stderr, "auto-scroll failed unlocks=%d locked=%d presented=%d\n", unlocks, gMockLocked, gMockPresented);
         return 32;
     }
+    int unlocksAfterLock = unlocks;
+    // Pulling down Notification Center while already unlocked presents CoverSheet
+    // with isUILocked=NO; FastLockX must leave it open.
+    gMockPresented = YES;
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"SBCoverSheetDidPresentNotification" object:nil];
+    run(0.45);
+    if (!gMockPresented || unlocks != unlocksAfterLock) {
+        fprintf(stderr, "notification center dismissed unlocks=%d->%d presented=%d\n",
+                unlocksAfterLock, unlocks, gMockPresented);
+        return 34;
+    }
     if (!fastlockx_lite_disable_always_on_in_session()) return 33;
     return 0;
 #else

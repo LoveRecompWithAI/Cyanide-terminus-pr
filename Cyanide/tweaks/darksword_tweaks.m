@@ -46,7 +46,7 @@ static bool ds_use_applib_a13_fastpath(void)
 // Numbers are hex strings: signed IMPs don't fit a plist integer.
 static NSString *const kDSJournalKey = @"CyanideDarkSwordUndo";
 static NSString *const kDSTweakNames[DSTweakCount] = {
-    @"applib", @"flyin", @"dots", @"wake", @"backlight", @"doubletap", @"drag", @"dockbg", @"pagedots",
+    @"applib", @"todayview", @"flyin", @"dots", @"wake", @"backlight", @"doubletap", @"drag", @"dockbg", @"pagedots",
 };
 static int g_ds_journal_tweak = -1;
 
@@ -838,6 +838,90 @@ bool darksword_tweak_disable_app_library_in_session(void)
 
     printf("[DST:APPLIB] result=%d\n", ok);
     return ok;
+}
+
+static bool ds_set_today_view_hidden(bool hidden)
+{
+    uint64_t clsIC = r_class("SBIconController");
+    uint64_t ctrl = r_is_objc_ptr(clsIC) ? r_msg2_main(clsIC, "sharedInstance", 0, 0, 0, 0) : 0;
+    uint64_t mgr = r_is_objc_ptr(ctrl) && r_responds_main(ctrl, "iconManager")
+        ? r_msg2_main(ctrl, "iconManager", 0, 0, 0, 0) : 0;
+    uint64_t rootFC = r_is_objc_ptr(mgr) && r_responds_main(mgr, "rootFolderController")
+        ? r_msg2_main(mgr, "rootFolderController", 0, 0, 0, 0) : 0;
+    uint64_t rootView = r_is_objc_ptr(rootFC) && r_responds_main(rootFC, "rootFolderView")
+        ? r_msg2_main(rootFC, "rootFolderView", 0, 0, 0, 0) : 0;
+    if (!r_is_objc_ptr(rootFC) && !r_is_objc_ptr(rootView)) {
+        printf("[DST:TODAY] rootFolderController/rootFolderView unavailable\n");
+        return false;
+    }
+
+    uint64_t pageTarget = 0;
+    if (r_is_objc_ptr(rootFC) && r_responds_main(rootFC, "setLeadingCustomViewPageHidden:")) {
+        pageTarget = rootFC;
+    } else if (r_is_objc_ptr(rootView) && r_responds_main(rootView, "setLeadingCustomViewPageHidden:")) {
+        pageTarget = rootView;
+    }
+
+    bool pageOK = false;
+    if (pageTarget) {
+        r_msg2_main(pageTarget, "setLeadingCustomViewPageHidden:", hidden ? 1 : 0, 0, 0, 0);
+        pageOK = r_last_main_ok();
+        if (pageOK && r_responds_main(pageTarget, "isLeadingCustomViewPageHidden")) {
+            uint64_t nowHidden = r_msg2_main(pageTarget, "isLeadingCustomViewPageHidden", 0, 0, 0, 0);
+            pageOK = r_last_main_ok() && ((nowHidden & 0xff) == (hidden ? 1u : 0u));
+        }
+        printf("[DST:TODAY] setLeadingCustomViewPageHidden:%d ok=%d\n", hidden ? 1 : 0, pageOK);
+    }
+
+    if (r_is_objc_ptr(rootFC) && r_responds_main(rootFC, "setTodayViewPageHidden:")) {
+        r_msg2_main(rootFC, "setTodayViewPageHidden:", hidden ? 1 : 0, 0, 0, 0);
+    }
+
+    uint64_t autoTarget = 0;
+    if (r_is_objc_ptr(rootFC) && r_responds_main(rootFC, "setAllowsAutoscrollToLeadingCustomView:")) {
+        autoTarget = rootFC;
+    } else if (r_is_objc_ptr(rootView) && r_responds_main(rootView, "setAllowsAutoscrollToLeadingCustomView:")) {
+        autoTarget = rootView;
+    }
+    if (autoTarget) {
+        r_msg2_main(autoTarget, "setAllowsAutoscrollToLeadingCustomView:", hidden ? 0 : 1, 0, 0, 0);
+    }
+
+    int gateHooks = 0;
+    if (hidden) {
+        gateHooks += ds_force_method_zero("SBRootFolderView", "leadingCustomPageCount") ? 1 : 0;
+        gateHooks += ds_force_method_zero("SBRootFolderView", "allowsAutoscrollToLeadingCustomView") ? 1 : 0;
+        gateHooks += ds_force_method_zero("SBHIconManager", "presentTodayOverlay") ? 1 : 0;
+        gateHooks += ds_force_method_zero("SBHIconManager", "presentTodayOverlayForIconDragManager:") ? 1 : 0;
+        gateHooks += ds_force_method_zero("SBIconController", "activateTodayViewWithCompletion:") ? 1 : 0;
+        printf("[DST:TODAY] gate hooks installed=%d\n", gateHooks);
+    }
+
+    if (r_is_objc_ptr(rootView) && r_responds_main(rootView, "_updatePageControlNumberOfPages")) {
+        r_msg2_main(rootView, "_updatePageControlNumberOfPages", 0, 0, 0, 0);
+    }
+    if (r_is_objc_ptr(mgr)) {
+        if (r_responds_main(mgr, "setNeedsRelayout:")) {
+            r_msg2_main(mgr, "setNeedsRelayout:", 1, 0, 0, 0);
+        }
+        if (r_responds_main(mgr, "layoutIconListsWithAnimationType:forceRelayout:")) {
+            r_msg2_main(mgr, "layoutIconListsWithAnimationType:forceRelayout:", 0, 1, 0, 0);
+        }
+    }
+    ds_refresh_root_folder_after_app_library_change(rootFC, rootView);
+
+    if (!hidden) {
+        return pageTarget ? pageOK : true;
+    }
+    return pageOK || gateHooks > 0;
+}
+
+bool darksword_tweak_disable_today_view_in_session(void)
+{
+    darksword_journal_begin(DSTweakTodayView);
+    ds_journal_record(@"x", 1, 0, 0, 0, 0, 0);
+    printf("[DST:TODAY] disabling today view\n");
+    return ds_set_today_view_hidden(true);
 }
 
 bool darksword_tweak_disable_icon_fly_in_in_session(void)
@@ -2727,6 +2811,8 @@ bool darksword_tweak_undo_in_session(DSTweak tweak)
         if (!ds_set_dock_background_hidden(false)) return false;
     } else if (tweak == DSTweakPageDots && entries.count) {
         if (!ds_set_page_dots_hidden(false)) return false;
+    } else if (tweak == DSTweakTodayView && entries.count) {
+        if (!ds_set_today_view_hidden(false)) return false;
     } else if (tweak == DSTweakAppLibrary && restored > 0) {
         uint64_t clsIC = r_class("SBIconController");
         uint64_t ctrl = r_is_objc_ptr(clsIC) ? r_msg2(clsIC, "sharedInstance", 0, 0, 0, 0) : 0;

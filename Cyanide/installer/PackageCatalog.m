@@ -470,6 +470,18 @@ static const NSInteger kSecCylinder         = SectionCylinder;
                                      enabledKey:kSettingsDSDisableAppLibrary
                                           isNew:NO];
 
+        Package *disableTodayView = [[Package alloc] initWithIdentifier:@"com.darksword.disable-today-view"
+                                           name:@"Disable Today View"
+                               shortDescription:@"Remove the left Widgets page"
+                                longDescription:@"Removes the Today View widgets page to the left of your first Home Screen page. Swiping right on the first page becomes a no-op. Turn it off to bring the page back; a respring also does."
+                                        version:version
+                                         author:@"LoveRecompWithAI"
+                                       category:@"SpringBoard"
+                                     symbolName:@"sidebar.left"
+                                           kind:PackageInstallKindToggle
+                                     enabledKey:kSettingsDSDisableTodayView
+                                          isNew:YES];
+
         // One-shot tweaks are not packages: they write a file or setting once and
         // have nothing to keep applied, so they live only in Settings › One-Time Changes
         // (Lock Screen Timeout, Automation Banners, Passcode Style, OTA Updates,
@@ -483,6 +495,7 @@ static const NSInteger kSecCylinder         = SectionCylinder;
             powercuff,
 
             disableAppLibrary,
+            disableTodayView,
 
             [[Package alloc] initWithIdentifier:@"com.darksword.disable-icon-flyin"
                                            name:@"Disable Icon Fly-In"

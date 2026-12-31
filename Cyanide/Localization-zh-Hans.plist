@@ -7490,6 +7490,12 @@ The effects are from Cylinder by Reed Weichler and Ryan Nair (MIT License), by t
 运行结束前，请保持 Cyanide 打开且屏幕点亮。效果仅在内存中生效，注销后会失效，直到下次运行 Cyanide。
 
 这些效果来自 Reed Weichler 和 Ryan Nair 的 Cylinder（MIT 许可证），各效果的作者见列表。根据滚动位置播放效果是 ossieandco 的创意 (lara-f2)。</string>
+		<key>Disable Today View</key>
+		<string>停用今天视图</string>
+		<key>Remove the left Widgets page</key>
+		<string>移除主屏幕左侧的小组件页面</string>
+		<key>Removes the Today View widgets page to the left of your first Home Screen page. Swiping right on the first page becomes a no-op. Turn it off to bring the page back; a respring also does.</key>
+		<string>移除主屏幕第一页左侧的“今天视图”小组件页面，向右轻扫第一页将不再切换过去。关闭此开关即可恢复该页面，注销也会恢复。</string>
 	</dict>
 </dict>
 </plist>

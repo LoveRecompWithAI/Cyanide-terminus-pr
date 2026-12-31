@@ -495,6 +495,7 @@ static NSString * const kSettingsPowercuffAppliedBoot = @"PowercuffAppliedBootSe
 static NSString * const kSettingsPowercuffNominalNoticeShown = @"cyanide.powercuff.nominalDefaultNoticeShown.v1";
 
 NSString * const kSettingsDSDisableAppLibrary = @"DSDisableAppLibrary";
+NSString * const kSettingsDSDisableTodayView  = @"DSDisableTodayView";
 NSString * const kSettingsDSDisableIconFlyIn  = @"DSDisableIconFlyIn";
 NSString * const kSettingsDSHideNewAppDots    = @"DSHideNewAppDots";
 NSString * const kSettingsDSHideDockBackground = @"DSHideDockBackground";
@@ -1675,6 +1676,7 @@ static NSSet<NSString *> *settings_springboard_oneshot_keys(void)
             kSettingsCarrierAliasEnabled,
             kSettingsCylinderEnabled,
             kSettingsDSDisableAppLibrary,
+            kSettingsDSDisableTodayView,
             kSettingsDSDisableIconFlyIn,
             kSettingsDSHideNewAppDots,
             kSettingsDSHideDockBackground,
@@ -1984,6 +1986,7 @@ static NSArray<NSString *> *settings_rc_backed_tweak_keys(void)
             kSettingsSBCEnabled,
             kSettingsPowercuffEnabled,
             kSettingsDSDisableAppLibrary,
+            kSettingsDSDisableTodayView,
             kSettingsDSDisableIconFlyIn,
             kSettingsDSHideNewAppDots,
             kSettingsDSHideDockBackground,
@@ -5074,6 +5077,7 @@ static BOOL settings_dark_tweaks_should_run(NSUserDefaults *d, BOOL pendingOnly)
 {
     NSArray<NSString *> *keys = @[
         kSettingsDSDisableAppLibrary,
+        kSettingsDSDisableTodayView,
         kSettingsDSDisableIconFlyIn,
         kSettingsDSHideNewAppDots,
         kSettingsDSHideDockBackground,
@@ -5092,6 +5096,7 @@ static BOOL settings_dark_tweaks_should_run(NSUserDefaults *d, BOOL pendingOnly)
 typedef struct {
     bool any;
     bool disableAppLibrary;
+    bool disableTodayView;
     bool disableIconFlyIn;
     bool hideNewAppDots;
     bool hideDockBackground;
@@ -5110,6 +5115,7 @@ static void settings_mark_dark_tweak_results(NSUserDefaults *d, SettingsDarkTwea
         settings_mark_tweak_applied(key, ok);
     };
     mark(kSettingsDSDisableAppLibrary, result.disableAppLibrary);
+    mark(kSettingsDSDisableTodayView, result.disableTodayView);
     mark(kSettingsDSDisableIconFlyIn, result.disableIconFlyIn);
     mark(kSettingsDSHideNewAppDots, result.hideNewAppDots);
     mark(kSettingsDSHideDockBackground, result.hideDockBackground);
@@ -5124,6 +5130,7 @@ static bool settings_dark_tweaks_result_all_ok(SettingsDarkTweaksResult result)
 {
     return result.any &&
            result.disableAppLibrary &&
+           result.disableTodayView &&
            result.disableIconFlyIn &&
            result.hideNewAppDots &&
            result.hideDockBackground &&
@@ -5139,6 +5146,7 @@ static NSDictionary<NSString *, NSNumber *> *settings_dark_tweak_ids(void)
 {
     return @{
         kSettingsDSDisableAppLibrary:      @(DSTweakAppLibrary),
+        kSettingsDSDisableTodayView:       @(DSTweakTodayView),
         kSettingsDSDisableIconFlyIn:       @(DSTweakIconFlyIn),
         kSettingsDSHideNewAppDots:         @(DSTweakNewAppDots),
         kSettingsDSHideDockBackground:     @(DSTweakDockBackground),
@@ -5166,6 +5174,7 @@ static const char *settings_dark_tweak_title(NSString *key)
 {
     NSDictionary *titles = @{
         kSettingsDSDisableAppLibrary: @"Disable App Library",
+        kSettingsDSDisableTodayView: @"Disable Today View",
         kSettingsDSDisableIconFlyIn: @"Disable Icon Fly-In",
         kSettingsDSHideNewAppDots: @"Hide New App Dots",
         kSettingsDSHideDockBackground: @"Hide Dock Background",
@@ -5207,6 +5216,7 @@ static SettingsDarkTweaksResult settings_apply_dark_tweaks_from_defaults_locked(
         return [d boolForKey:key] && (!onlyKeys || [onlyKeys containsObject:key]);
     };
     BOOL disableAppLibrary = on(kSettingsDSDisableAppLibrary);
+    BOOL disableTodayView = on(kSettingsDSDisableTodayView);
     BOOL disableIconFlyIn = on(kSettingsDSDisableIconFlyIn);
     BOOL hideNewAppDots = on(kSettingsDSHideNewAppDots);
     BOOL hideDockBackground = on(kSettingsDSHideDockBackground);
@@ -5217,6 +5227,7 @@ static SettingsDarkTweaksResult settings_apply_dark_tweaks_from_defaults_locked(
     BOOL dragCoefficientEnabled = on(kSettingsDSDragCoefficientEnabled);
     SettingsDarkTweaksResult result = {
         .disableAppLibrary = true,
+        .disableTodayView = true,
         .disableIconFlyIn = true,
         .hideNewAppDots = true,
         .hideDockBackground = true,
@@ -5227,8 +5238,9 @@ static SettingsDarkTweaksResult settings_apply_dark_tweaks_from_defaults_locked(
         .dragCoefficient = true,
     };
 
-    printf("[DST] apply appLib=%d flyIn=%d dots=%d dockBg=%d pageDots=%d wake=%d backlight=%d dblTap=%d drag=%d\n",
+    printf("[DST] apply appLib=%d todayView=%d flyIn=%d dots=%d dockBg=%d pageDots=%d wake=%d backlight=%d dblTap=%d drag=%d\n",
            disableAppLibrary,
+           disableTodayView,
            disableIconFlyIn,
            hideNewAppDots,
            hideDockBackground,
@@ -5241,6 +5253,10 @@ static SettingsDarkTweaksResult settings_apply_dark_tweaks_from_defaults_locked(
     if (disableAppLibrary) {
         result.any = true;
         result.disableAppLibrary = darksword_tweak_disable_app_library_in_session();
+    }
+    if (disableTodayView) {
+        result.any = true;
+        result.disableTodayView = darksword_tweak_disable_today_view_in_session();
     }
     if (disableIconFlyIn) {
         result.any = true;
@@ -9877,6 +9893,7 @@ static BOOL settings_prime_location_sim_uber_stealth_locked(NSUserDefaults *d,
 static BOOL settings_key_is_dark_tweak(NSString *key)
 {
     return [key isEqualToString:kSettingsDSDisableAppLibrary] ||
+           [key isEqualToString:kSettingsDSDisableTodayView] ||
            [key isEqualToString:kSettingsDSDisableIconFlyIn] ||
            [key isEqualToString:kSettingsDSHideNewAppDots] ||
            [key isEqualToString:kSettingsDSHideDockBackground] ||
@@ -10552,6 +10569,7 @@ void settings_register_defaults(void)
         kSettingsPowercuffLevel:   @"nominal",
 
         kSettingsDSDisableAppLibrary: @NO,
+        kSettingsDSDisableTodayView:  @NO,
         kSettingsDSDisableIconFlyIn:  @NO,
         kSettingsDSHideNewAppDots:    @NO,
         kSettingsDSHideDockBackground: @NO,

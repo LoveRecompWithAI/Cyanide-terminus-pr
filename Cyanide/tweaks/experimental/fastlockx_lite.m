@@ -224,8 +224,18 @@ static void flx_log_state(const char *stage)
         r_msg2_main(manager, "coverSheetViewController", 0, 0, 0, 0) : 0;
     bool coverAuthenticated = false;
     bool coverPasscodeVisible = false;
+    bool coverDidDismissOn = false;
     flx_bool_message_main(cover, "isAuthenticated", &coverAuthenticated);
     flx_bool_message_main(cover, "isPasscodeLockVisible", &coverPasscodeVisible);
+    flx_bool_message_main(cover, "didDismissSinceScreenOn", &coverDidDismissOn);
+
+    uint64_t csMgr = flx_coversheet_presentation_manager();
+    bool csPresented = false;
+    bool csDismissedKeybag = false;
+    bool csDismissedKeybagAuth = false;
+    flx_bool_message_main(csMgr, "isPresented", &csPresented);
+    flx_bool_message_main(csMgr, "hasBeenDismissedSinceKeybagLock", &csDismissedKeybag);
+    flx_bool_message_main(csMgr, "hasBeenDismissedSinceKeybagLockAndAuthenticated", &csDismissedKeybagAuth);
 
     uint64_t resource = flx_shared_instance("SBUIBiometricResource");
     bool matching = false;
@@ -239,7 +249,8 @@ static void flx_log_state(const char *stage)
     printf("[FLX] state %s locked=%d visible=%d active=%d unlocking=%d disabled=%d "
            "userAuth=%d passcode=%d coordAuth=%d coordEnabled=%d coordUnlockDisabled=%d "
            "coordAutoDisabled=%d coordState=%llu%s envAuth=%d envScreenOff=%d envAuto=%d "
-           "coverAuth=%d passcodeVisible=%d matching=%d matchingAllowed=%d lockout=%llu%s\n",
+           "coverAuth=%d passcodeVisible=%d coverDidDismissOn=%d csPres=%d csKeybag=%d csKeybagAuth=%d "
+           "matching=%d matchingAllowed=%d lockout=%llu%s\n",
            stage ? stage : "?",
            locked,
            visible,
@@ -259,6 +270,10 @@ static void flx_log_state(const char *stage)
            envAutoUnlock,
            coverAuthenticated,
            coverPasscodeVisible,
+           coverDidDismissOn,
+           csPresented,
+           csDismissedKeybag,
+           csDismissedKeybagAuth,
            matching,
            matchingAllowed,
            (unsigned long long)lockout,
@@ -701,9 +716,70 @@ static void flx_invoke_now(uint64_t invocation)
     }
 }
 
+static bool flx_is_notification_center_active(uint64_t manager)
+{
+    if (!r_is_objc_ptr(manager)) return false;
+
+    uint64_t env = r_responds(manager, "lockScreenEnvironment") ?
+        r_msg2_main(manager, "lockScreenEnvironment", 0, 0, 0, 0) : 0;
+    bool envScreenOff = false;
+    if (flx_bool_message_main(env, "isInScreenOffMode", &envScreenOff) && envScreenOff) {
+        return false;
+    }
+
+    uint64_t cover = r_responds(manager, "coverSheetViewController") ?
+        r_msg2_main(manager, "coverSheetViewController", 0, 0, 0, 0) : 0;
+    bool coverScreenOff = false;
+    if (flx_bool_message_main(cover, "isInScreenOffMode", &coverScreenOff) && coverScreenOff) {
+        return false;
+    }
+
+    if (!flx_is_authenticated(manager)) {
+        return false;
+    }
+
+    uint64_t csMgr = flx_coversheet_presentation_manager();
+    bool dismissedKeybagAuth = false;
+    if (flx_bool_message_main(csMgr, "hasBeenDismissedSinceKeybagLockAndAuthenticated",
+                              &dismissedKeybagAuth)) {
+        if (!dismissedKeybagAuth) return false;
+        bool didDismissScreenOn = false;
+        if (flx_bool_message_main(cover, "didDismissSinceScreenOn", &didDismissScreenOn) &&
+            !didDismissScreenOn) {
+            return false;
+        }
+        return true;
+    }
+
+    bool dismissedKeybag = false;
+    if (flx_bool_message_main(csMgr, "hasBeenDismissedSinceKeybagLock", &dismissedKeybag) &&
+        dismissedKeybag) {
+        bool didDismissScreenOn = false;
+        if (flx_bool_message_main(cover, "didDismissSinceScreenOn", &didDismissScreenOn) &&
+            !didDismissScreenOn) {
+            return false;
+        }
+        return true;
+    }
+
+    bool didDismissScreenOn = false;
+    if (flx_bool_message_main(cover, "didDismissSinceScreenOn", &didDismissScreenOn)) {
+        return didDismissScreenOn;
+    }
+    return false;
+}
+
 static bool flx_lock_gate_active(uint64_t manager)
 {
     if (!r_is_objc_ptr(manager)) return false;
+
+    uint64_t env = r_responds(manager, "lockScreenEnvironment") ?
+        r_msg2_main(manager, "lockScreenEnvironment", 0, 0, 0, 0) : 0;
+    bool envScreenOff = false;
+    flx_bool_message_main(env, "isInScreenOffMode", &envScreenOff);
+    if (flx_is_notification_center_active(manager)) {
+        return false;
+    }
 
     bool locked = false;
     bool visible = false;
@@ -713,11 +789,6 @@ static bool flx_lock_gate_active(uint64_t manager)
     bool haveVisible = flx_bool_message_main(manager, "isLockScreenVisible", &visible);
     bool haveActive = flx_bool_message_main(manager, "isLockScreenActive", &active);
     flx_bool_message_main(manager, "isUIUnlocking", &unlocking);
-
-    uint64_t env = r_responds(manager, "lockScreenEnvironment") ?
-        r_msg2_main(manager, "lockScreenEnvironment", 0, 0, 0, 0) : 0;
-    bool envScreenOff = false;
-    flx_bool_message_main(env, "isInScreenOffMode", &envScreenOff);
 
     return (haveLocked && locked) ||
            (haveVisible && visible) ||
@@ -1057,6 +1128,10 @@ bool fastlockx_lite_attempt_unlock_in_session(bool diagnosticLogging)
         printf("[FLX] host unlock nudge skipped: not authenticated yet\n");
         return false;
     }
+    if (flx_is_notification_center_active(manager)) {
+        printf("[FLX] host unlock nudge skipped: Notification Center active\n");
+        return false;
+    }
 
     bool modernOK = flx_attempt_biometric_unlock();
     usleep(80000);
@@ -1298,11 +1373,11 @@ static const char *const kFastLockXNativeJS =
     "var _flxLastDismissMs = 0;\n"
     "var _flxLastPulseMs = 0;\n"
     "var _flxPulseWaitingOn = false;\n"
+    "var _flxArmedForUnlock = true;\n"
     "function _flxStillLocked() {\n"
-    "  var l = false;\n"
-    "  if (mgr) { try { if (mgr.isUILocked) l = true; } catch(e) {} }\n"
-    "  if (!l && csMgr) { try { if (csMgr.isPresented || csMgr.isCoverSheetPresented) l = true; } catch(e) {} }\n"
-    "  return l;\n"
+    "  if (mgr) { try { if (mgr.isUILocked) return true; } catch(e) {} }\n"
+    "  if (csMgr) { try { if (csMgr.isPresented || csMgr.isCoverSheetPresented) return true; } catch(e) {} }\n"
+    "  return false;\n"
     "}\n"
     "function _flxAuthed() {\n"
     "  if (userAuth) { try { if (userAuth.isAuthenticated) return true; } catch(e) {} }\n"
@@ -1311,23 +1386,66 @@ static const char *const kFastLockXNativeJS =
     "  if (env) { try { if (env.isAuthenticated) return true; } catch(e) {} }\n"
     "  return false;\n"
     "}\n"
+    "function _flxIsNotificationCenter() {\n"
+    "  if (csMgr) {\n"
+    "    try {\n"
+    "      var authDismissed = csMgr.hasBeenDismissedSinceKeybagLockAndAuthenticated;\n"
+    "      if (typeof authDismissed === 'boolean') {\n"
+    "        if (!authDismissed) return false;\n"
+    "        var screenOnDismissed = cover ? cover.didDismissSinceScreenOn : undefined;\n"
+    "        if (typeof screenOnDismissed === 'boolean' && !screenOnDismissed) return false;\n"
+    "        return true;\n"
+    "      }\n"
+    "      var keybagDismissed = csMgr.hasBeenDismissedSinceKeybagLock;\n"
+    "      if (typeof keybagDismissed === 'boolean') {\n"
+    "        if (!keybagDismissed) return false;\n"
+    "        var screenOnDismissed2 = cover ? cover.didDismissSinceScreenOn : undefined;\n"
+    "        if (typeof screenOnDismissed2 === 'boolean' && !screenOnDismissed2) return false;\n"
+    "        return true;\n"
+    "      }\n"
+    "    } catch(e) {}\n"
+    "  }\n"
+    "  if (cover) {\n"
+    "    try {\n"
+    "      if (typeof cover.didDismissSinceScreenOn === 'boolean') {\n"
+    "        return !!cover.didDismissSinceScreenOn && !_flxArmedForUnlock;\n"
+    "      }\n"
+    "    } catch(e) {}\n"
+    "  }\n"
+    "  return !_flxArmedForUnlock;\n"
+    "}\n"
     "function flxTick() {\n"
     "  var locked = false;\n"
     "  if (mgr) { try { locked = !!mgr.isUILocked; } catch(e) {} }\n"
     "  var presented = false;\n"
     "  if (csMgr) { try { presented = !!(csMgr.isPresented || csMgr.isCoverSheetPresented); } catch(e) {} }\n"
-    "  if (!locked && !presented) {\n"
-    "    _flxPulseWaitingOn = false;\n"
-    "    return 'unlocked';\n"
-    "  }\n"
     "  var screenOff = false;\n"
-    "  if (env) { try { screenOff = !!env.isInScreenOffMode; } catch(e) {} }\n"
+    "  if (env) { try { if (env.isInScreenOffMode) screenOff = true; } catch(e) {} }\n"
+    "  if (!screenOff && cover) { try { if (cover.isInScreenOffMode) screenOff = true; } catch(e) {} }\n"
+    "  var now = Date.now();\n"
+    "  var authed = _flxAuthed();\n"
     "  if (screenOff) {\n"
+    "    _flxArmedForUnlock = true;\n"
     "    _flxPulseWaitingOn = false;\n"
     "    return 'screen-off';\n"
     "  }\n"
-    "  var now = Date.now();\n"
-    "  if (_flxAuthed()) {\n"
+    "  if (!authed) {\n"
+    "    _flxArmedForUnlock = true;\n"
+    "  } else {\n"
+    "    if (!locked && !presented) {\n"
+    "      _flxArmedForUnlock = false;\n"
+    "      _flxPulseWaitingOn = false;\n"
+    "      return 'unlocked';\n"
+    "    }\n"
+    "    // SpringBoard sets isUILocked=YES in lockScreenViewControllerDidPresent even\n"
+    "    // when CoverSheet opened as Notification Center while already unlocked;\n"
+    "    // distinguish Notification Center from Lock Screen via Apple's dismissal state.\n"
+    "    if (_flxIsNotificationCenter()) {\n"
+    "      _flxPulseWaitingOn = false;\n"
+    "      return 'notification-center';\n"
+    "    }\n"
+    "  }\n"
+    "  if (authed) {\n"
     "    _flxPulseWaitingOn = false;\n"
     "    var unlocking = false;\n"
     "    if (mgr) { try { unlocking = !!mgr.isUIUnlocking; } catch(e) {} }\n"
@@ -1500,7 +1618,7 @@ static bool flx_install_native_auto_unlock_engine(uint64_t manager,
 
     uint64_t NSInvocationCls = r_class("NSInvocation");
     const char *const kInvMethods[] = { "invoke" };
-    if (!flx_export_js_protocol(jsExportProto, "CyanideFLXJSV1Inv", NSInvocationCls,
+    if (!flx_export_js_protocol(jsExportProto, "CyanideFLXJSV2Inv", NSInvocationCls,
                                 NULL, 0, kInvMethods, 1)) {
         return false;
     }
@@ -1515,16 +1633,20 @@ static bool flx_install_native_auto_unlock_engine(uint64_t manager,
         { "isAuthenticated", "B", true, "isAuthenticated" },
     };
     const FLXJSPropSpec kCoverProps[] = {
-        { "isAuthenticated",       "B", true, "isAuthenticated" },
-        { "isPasscodeLockVisible", "B", true, "isPasscodeLockVisible" },
+        { "isAuthenticated",         "B", true, "isAuthenticated" },
+        { "isPasscodeLockVisible",   "B", true, "isPasscodeLockVisible" },
+        { "didDismissSinceScreenOn", "B", true, "didDismissSinceScreenOn" },
+        { "isInScreenOffMode",       "B", true, "isInScreenOffMode" },
     };
     const FLXJSPropSpec kEnvProps[] = {
         { "isAuthenticated",   "B", true, "isAuthenticated" },
         { "isInScreenOffMode", "B", true, "isInScreenOffMode" },
     };
     const FLXJSPropSpec kCSMgrProps[] = {
-        { "isPresented",           "B", true, "isPresented" },
-        { "isCoverSheetPresented", "B", true, "isCoverSheetPresented" },
+        { "isPresented",                                  "B", true, "isPresented" },
+        { "isCoverSheetPresented",                        "B", true, "isCoverSheetPresented" },
+        { "hasBeenDismissedSinceKeybagLock",              "B", true, "hasBeenDismissedSinceKeybagLock" },
+        { "hasBeenDismissedSinceKeybagLockAndAuthenticated", "B", true, "hasBeenDismissedSinceKeybagLockAndAuthenticated" },
     };
     const FLXJSPropSpec kBioProps[] = {
         { "isMatchingEnabled",     "B", true, "isMatchingEnabled" },
@@ -1533,30 +1655,37 @@ static bool flx_install_native_auto_unlock_engine(uint64_t manager,
     };
 
     uint64_t mgrCls = r_dlsym_call(R_TIMEOUT, "object_getClass", manager, 0, 0, 0, 0, 0, 0, 0);
-    (void)flx_export_js_protocol(jsExportProto, "CyanideFLXJSV1Mgr", mgrCls, kMgrProps, 4, NULL, 0);
+    (void)flx_export_js_protocol(jsExportProto, "CyanideFLXJSV2Mgr", mgrCls,
+                                 kMgrProps, sizeof(kMgrProps) / sizeof(kMgrProps[0]), NULL, 0);
     if (r_is_objc_ptr(userAuth)) {
         uint64_t cls = r_dlsym_call(R_TIMEOUT, "object_getClass", userAuth, 0, 0, 0, 0, 0, 0, 0);
-        (void)flx_export_js_protocol(jsExportProto, "CyanideFLXJSV1UserAuth", cls, kAuthProps, 1, NULL, 0);
+        (void)flx_export_js_protocol(jsExportProto, "CyanideFLXJSV2UserAuth", cls,
+                                     kAuthProps, sizeof(kAuthProps) / sizeof(kAuthProps[0]), NULL, 0);
     }
     if (r_is_objc_ptr(coordinator)) {
         uint64_t cls = r_dlsym_call(R_TIMEOUT, "object_getClass", coordinator, 0, 0, 0, 0, 0, 0, 0);
-        (void)flx_export_js_protocol(jsExportProto, "CyanideFLXJSV1Coord", cls, kAuthProps, 1, NULL, 0);
+        (void)flx_export_js_protocol(jsExportProto, "CyanideFLXJSV2Coord", cls,
+                                     kAuthProps, sizeof(kAuthProps) / sizeof(kAuthProps[0]), NULL, 0);
     }
     if (r_is_objc_ptr(cover)) {
         uint64_t cls = r_dlsym_call(R_TIMEOUT, "object_getClass", cover, 0, 0, 0, 0, 0, 0, 0);
-        (void)flx_export_js_protocol(jsExportProto, "CyanideFLXJSV1Cover", cls, kCoverProps, 2, NULL, 0);
+        (void)flx_export_js_protocol(jsExportProto, "CyanideFLXJSV2Cover", cls,
+                                     kCoverProps, sizeof(kCoverProps) / sizeof(kCoverProps[0]), NULL, 0);
     }
     if (r_is_objc_ptr(env)) {
         uint64_t cls = r_dlsym_call(R_TIMEOUT, "object_getClass", env, 0, 0, 0, 0, 0, 0, 0);
-        (void)flx_export_js_protocol(jsExportProto, "CyanideFLXJSV1Env", cls, kEnvProps, 2, NULL, 0);
+        (void)flx_export_js_protocol(jsExportProto, "CyanideFLXJSV2Env", cls,
+                                     kEnvProps, sizeof(kEnvProps) / sizeof(kEnvProps[0]), NULL, 0);
     }
     if (r_is_objc_ptr(csMgr)) {
         uint64_t cls = r_dlsym_call(R_TIMEOUT, "object_getClass", csMgr, 0, 0, 0, 0, 0, 0, 0);
-        (void)flx_export_js_protocol(jsExportProto, "CyanideFLXJSV1CSMgr", cls, kCSMgrProps, 2, NULL, 0);
+        (void)flx_export_js_protocol(jsExportProto, "CyanideFLXJSV2CSMgr", cls,
+                                     kCSMgrProps, sizeof(kCSMgrProps) / sizeof(kCSMgrProps[0]), NULL, 0);
     }
     if (r_is_objc_ptr(resource)) {
         uint64_t cls = r_dlsym_call(R_TIMEOUT, "object_getClass", resource, 0, 0, 0, 0, 0, 0, 0);
-        (void)flx_export_js_protocol(jsExportProto, "CyanideFLXJSV1Bio", cls, kBioProps, 3, NULL, 0);
+        (void)flx_export_js_protocol(jsExportProto, "CyanideFLXJSV2Bio", cls,
+                                     kBioProps, sizeof(kBioProps) / sizeof(kBioProps[0]), NULL, 0);
     }
 
     uint64_t invIntent3 = flx_build_intent_invocation(manager, coordinator, kFastLockXBiometricUnlockIntentDismiss);
@@ -1697,7 +1826,12 @@ static bool flx_install_native_auto_unlock_engine(uint64_t manager,
             "SBUIBiometricResourceStateDidChangeNotification",
             "SBLockScreenUIDidLockNotification",
             "SBLockScreenUIWillLockNotification",
+            "SBLockScreenUIDidDismissNotification",
+            "SBLockScreenDimmedNotification",
+            "SBLockScreenUndimmedNotification",
+            "SBCoverSheetWillPresentNotification",
             "SBCoverSheetDidPresentNotification",
+            "SBCoverSheetDidDismissNotification",
             "CSCoverSheetDidPresentNotification",
         };
         flx_register_assoc_observer(manager, kFastLockXJSNotifObserverKey, mainInv,
@@ -1719,11 +1853,21 @@ static bool flx_install_native_auto_unlock_engine(uint64_t manager,
     flx_release_remote_object(tickInv);
     flx_release_remote_object(jsCtx);
 
-    printf("[FLX NATIVE] installed Face ID auto-scroll engine state=%s intent3=0x%llx unlock=0x%llx cs=0x%llx\n",
+    bool hasDismissAuth = r_is_objc_ptr(csMgr) &&
+        r_responds(csMgr, "hasBeenDismissedSinceKeybagLockAndAuthenticated");
+    bool hasDismissKeybag = r_is_objc_ptr(csMgr) &&
+        r_responds(csMgr, "hasBeenDismissedSinceKeybagLock");
+    bool hasCoverDismissOn = r_is_objc_ptr(cover) &&
+        r_responds(cover, "didDismissSinceScreenOn");
+
+    printf("[FLX NATIVE] installed Face ID auto-scroll engine state=%s intent3=0x%llx unlock=0x%llx cs=0x%llx ncProps=%d/%d/%d\n",
            stateBuf[0] ? stateBuf : "?",
            (unsigned long long)invIntent3,
            (unsigned long long)invUnlock,
-           (unsigned long long)invCoverDismiss);
+           (unsigned long long)invCoverDismiss,
+           hasDismissAuth,
+           hasDismissKeybag,
+           hasCoverDismissOn);
     return true;
 }
 

@@ -59,7 +59,56 @@ static int off, on, unlocks; static bool badSource, badUnlock;
 static BOOL gMockAuthed = NO;
 static BOOL gMockLocked = YES;
 static BOOL gMockPresented = YES;
+static BOOL gMockDismissedKeybag = NO;
+static BOOL gMockDismissedKeybagAuth = NO;
+static BOOL gMockDidDismissScreenOn = NO;
+static BOOL gMockScreenOff = NO;
 #define SHARED + (instancetype)sharedInstance { static id s; if (!s) s = [self new]; return s; }
+#if defined(JSC_AUTO_SCROLL) || defined(JSC_IOS27_LAYOUT)
+@interface SBDashBoardLockScreenEnvironment : NSObject @end
+@implementation SBDashBoardLockScreenEnvironment SHARED
+- (BOOL)isAuthenticated { return gMockAuthed; }
+- (BOOL)isInScreenOffMode { return gMockScreenOff; }
+@end
+@interface CSCoverSheetViewController : NSObject @end
+@implementation CSCoverSheetViewController SHARED
+- (BOOL)isAuthenticated { return gMockAuthed; }
+- (BOOL)isPasscodeLockVisible { return NO; }
+- (BOOL)didDismissSinceScreenOn { return gMockDidDismissScreenOn; }
+- (BOOL)isInScreenOffMode { return gMockScreenOff; }
+@end
+static void mockCommitDismissal(void) {
+    gMockPresented = NO;
+    gMockLocked = NO;
+    if (gMockAuthed) {
+        gMockDismissedKeybag = YES;
+        gMockDismissedKeybagAuth = YES;
+        gMockDidDismissScreenOn = YES;
+    }
+}
+static void mockSleepAndLock(BOOL keepAuthedAOD) {
+    gMockScreenOff = YES;
+    gMockPresented = YES;
+    gMockLocked = YES;
+    gMockDidDismissScreenOn = NO;
+    if (!keepAuthedAOD) {
+        gMockAuthed = NO;
+        gMockDismissedKeybag = NO;
+        gMockDismissedKeybagAuth = NO;
+    }
+}
+static void mockOpenNotificationCenter(void) {
+    // Mirrors SBLockScreenManager.lockScreenViewControllerDidPresent -> _lockUI:
+    // SpringBoard sets isPresented=YES AND isUILocked=YES while keeping
+    // hasBeenDismissedSinceKeybagLockAndAuthenticated=YES and didDismissSinceScreenOn=YES.
+    gMockDidDismissScreenOn = YES;
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"SBCoverSheetWillPresentNotification" object:nil];
+    gMockPresented = YES;
+    gMockLocked = YES;
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"SBLockScreenUIDidLockNotification" object:nil];
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"SBCoverSheetDidPresentNotification" object:nil];
+}
+#endif
 #if defined(JSC_AUTO_SCROLL)
 @interface SBFUserAuthenticationController : NSObject @end
 @implementation SBFUserAuthenticationController SHARED
@@ -68,7 +117,9 @@ static BOOL gMockPresented = YES;
 @interface SBCoverSheetPresentationManager : NSObject @end
 @implementation SBCoverSheetPresentationManager SHARED
 - (BOOL)isPresented { return gMockPresented; }
-- (void)setCoverSheetPresented:(BOOL)p animated:(BOOL)a withCompletion:(id)c { if (!p) { gMockPresented = NO; gMockLocked = NO; } }
+- (BOOL)hasBeenDismissedSinceKeybagLock { return gMockDismissedKeybag; }
+- (BOOL)hasBeenDismissedSinceKeybagLockAndAuthenticated { return gMockDismissedKeybagAuth; }
+- (void)setCoverSheetPresented:(BOOL)p animated:(BOOL)a withCompletion:(id)c { if (!p) mockCommitDismissal(); }
 @end
 #elif defined(JSC_IOS27_LAYOUT)
 @interface SBFUserAuthenticationController : NSObject @end
@@ -84,7 +135,9 @@ static BOOL gMockPresented = YES;
 @implementation SBCoverSheetPresentationManager
 + (instancetype)sharedInstanceForMainDisplayIfExists { static id s; if (!s) s = [self new]; return s; }
 - (BOOL)isCoverSheetPresented { return gMockPresented; }
-- (void)setCoverSheetPresented:(BOOL)p animated:(BOOL)a withCompletion:(id)c { if (!p) { gMockPresented = NO; gMockLocked = NO; } }
+- (BOOL)hasBeenDismissedSinceKeybagLock { return gMockDismissedKeybag; }
+- (BOOL)hasBeenDismissedSinceKeybagLockAndAuthenticated { return gMockDismissedKeybagAuth; }
+- (void)setCoverSheetPresented:(BOOL)p animated:(BOOL)a withCompletion:(id)c { if (!p) mockCommitDismissal(); }
 @end
 #endif
 @interface SBLockScreenManager : NSObject @end
@@ -92,18 +145,21 @@ static BOOL gMockPresented = YES;
 - (BOOL)isUILocked { return gMockLocked; }
 - (BOOL)isLockScreenVisible { return gMockLocked; }
 - (BOOL)isUIUnlocking { return NO; }
+#if defined(JSC_AUTO_SCROLL) || defined(JSC_IOS27_LAYOUT)
+- (id)coverSheetViewController { return [CSCoverSheetViewController sharedInstance]; }
+- (id)lockScreenEnvironment { return [SBDashBoardLockScreenEnvironment sharedInstance]; }
+#endif
 #ifdef JSC_IOS27_LAYOUT
 - (id)biometricAuthenticationCoordinator { return [SBLockScreenBiometricAuthenticationCoordinator sharedInstance]; }
 - (BOOL)biometricAuthenticationCoordinator:(id)coord requestsUnlockWithIntent:(long long)intent {
     if (!gMockAuthed) { badUnlock = true; return NO; }
-    unlocks++; gMockLocked = NO; gMockPresented = NO; return YES;
+    unlocks++; mockCommitDismissal(); return YES;
 }
 #elif defined(JSC_AUTO_SCROLL)
 - (BOOL)unlockUIFromSource:(int)src withOptions:(id)opts {
     if (!gMockAuthed) { badUnlock = true; return NO; }
     unlocks++;
-    gMockLocked = NO;
-    gMockPresented = NO;
+    mockCommitDismissal();
     return YES;
 }
 #else
@@ -133,14 +189,67 @@ int main(void) { @autoreleasepool {
 #endif
     if (!ok) return 2;
 #if defined(JSC_AUTO_SCROLL) || defined(JSC_IOS27_LAYOUT)
-    run(0.5);
+    // Case 1: Locked -> unauthenticated swipe up sets hasBeenDismissedSinceKeybagLock=YES
+    // while hasBeenDismissedSinceKeybagLockAndAuthenticated=NO; Face ID still unlocks.
+    gMockDismissedKeybag = YES;
+    gMockDismissedKeybagAuth = NO;
+    run(0.4);
     if (unlocks != 0 || badUnlock) { fprintf(stderr, "early unlock while unauthed unlocks=%d\n", unlocks); return 31; }
     gMockAuthed = YES;
     [[NSNotificationCenter defaultCenter] postNotificationName:@"SBFUserAuthenticationStateDidChangeNotification" object:nil];
     run(0.35);
-    if (unlocks < 1 || gMockLocked || gMockPresented || badUnlock) {
+    if (unlocks < 1 || gMockLocked || gMockPresented || !gMockDismissedKeybagAuth || badUnlock) {
         fprintf(stderr, "auto-scroll failed unlocks=%d locked=%d presented=%d\n", unlocks, gMockLocked, gMockPresented);
         return 32;
+    }
+    int unlocksAfterLock = unlocks;
+    // Case 2: Pulling down Notification Center while unlocked triggers _lockUI (isUILocked=YES)
+    // and SBLockScreenUIDidLockNotification; FastLockX must leave Notification Center open.
+    mockOpenNotificationCenter();
+    run(0.45);
+    if (!gMockPresented || !gMockLocked || unlocks != unlocksAfterLock) {
+        fprintf(stderr, "notification center dismissed unlocks=%d->%d locked=%d presented=%d\n",
+                unlocksAfterLock, unlocks, gMockLocked, gMockPresented);
+        return 34;
+    }
+    // Dismiss NC manually and re-pull it a second time.
+    mockCommitDismissal();
+    run(0.2);
+    mockOpenNotificationCenter();
+    run(0.35);
+    if (!gMockPresented || !gMockLocked || unlocks != unlocksAfterLock) {
+        fprintf(stderr, "second notification center pull dismissed unlocks=%d->%d locked=%d presented=%d\n",
+                unlocksAfterLock, unlocks, gMockLocked, gMockPresented);
+        return 35;
+    }
+    // Case 3: Locking screen and waking on AOD (passcode grace period, didDismissSinceScreenOn=NO)
+    // must auto-dismiss once screen wakes.
+    mockSleepAndLock(YES);
+    run(0.25);
+    gMockScreenOff = NO;
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"SBLockScreenUndimmedNotification" object:nil];
+    run(0.35);
+    if (unlocks <= unlocksAfterLock || gMockLocked || gMockPresented) {
+        fprintf(stderr, "AOD grace-period wake failed unlocks=%d->%d locked=%d presented=%d\n",
+                unlocksAfterLock, unlocks, gMockLocked, gMockPresented);
+        return 36;
+    }
+    // Case 4: Full keybag lock -> wake -> Face ID unlocks -> clean NC check again.
+    unlocksAfterLock = unlocks;
+    mockSleepAndLock(NO);
+    run(0.25);
+    gMockScreenOff = NO;
+    run(0.2);
+    if (unlocks != unlocksAfterLock || badUnlock) {
+        fprintf(stderr, "full lock unlocked while unauthed unlocks=%d->%d\n", unlocksAfterLock, unlocks);
+        return 37;
+    }
+    gMockAuthed = YES;
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"SBFUserAuthenticationStateDidChangeNotification" object:nil];
+    run(0.35);
+    if (unlocks <= unlocksAfterLock || gMockLocked || gMockPresented) {
+        fprintf(stderr, "full lock Face ID wake failed unlocks=%d->%d\n", unlocksAfterLock, unlocks);
+        return 38;
     }
     if (!fastlockx_lite_disable_always_on_in_session()) return 33;
     return 0;
